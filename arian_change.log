@@ -62,3 +62,120 @@ Scope: Rule Engine 14 marks, Consequences/Taka 12 marks.
   FastAPI. All work runs under the conda env `py313` (Python 3.13.18):
   `source /usr/etc/profile.d/conda.sh && conda activate py313`.
   `pytest`, `pytest-asyncio` and `httpx` were installed into that env.
+
+---
+
+## 2026-12-10 — Phase 2: rule compiler, 422 fallback, deterministic rule engine
+
+Owner: Arian (Person 2 — Rule Compiler & Evaluator).
+Scope: Rule Engine 14 marks, Consequences/Taka 12 marks.
+
+### Added
+- `app/core/compiler.py` — the Phase 2 centrepiece. Owns the English→AST
+  translation, the strict validation and the SHA-256 cache.
+  - `LLMClient` Protocol seam (`system_prompt` / `user_prompt` / `schema` /
+    `temperature`), so the compiler can sit on any OpenAI-compatible endpoint
+    at `temperature=0` with `response_format={"type":"json_object"}`.
+  - `StructuredLLMClient` — lazy `httpx`, `OPENAI_API_KEY` / `OPENAI_BASE_URL`,
+    model `gpt-4o-mini` by default.
+  - `COMPILED_RULE_SCHEMA` — the §1.1 grammar as a JSON schema
+    (`$defs/condition` = leaf | all | any | not; `then` = decision/reason/
+    freeze).
+  - `build_compiler_prompt()` — encodes the §1.7 conventions: numbers in
+    digits, quoted strings / enums / booleans, `all`/`any`/`not` grouping to
+    nesting depth 5, the exact outcome and stop phrasing, the full §2
+    keyword table, and a worked example. The rule text is fenced and
+    labelled as data, so a hostile `memo` or prose cannot act as a prompt
+    instruction.
+  - Deterministic English parser as the default provider (the Problem
+    Statement permits "a hand-written parser"); the strict validator always
+    runs locally regardless of provider.
+  - `normalize_rule_text()` + `rule_cache_key()` — SHA-256 over the
+    normalized text with `COMPILER_VERSION` mixed in, so logic changes
+    invalidate the cache.
+  - `CompiledRuleCache` with `hits` / `misses` counters.
+  - `validate_condition()` — every leaf `fact` must be a valid §2 keyword
+    (`event.<path>`, built-in fact, or `f.<name>`); every operator must be one
+    of the ten §1.4 operators and must match the value/type rules (strict JSON
+    typing, `bool` is never an `int`); nesting depth ≤ 5; `decision` in
+    `APPROVE|HOLD|DECLINE`; `reason` in the six published codes; `freeze`
+    only on a `DECLINE` rule; `stop` must be explicit.
+  - `compile_session_start()` / `compile_rules_update()` returning a
+    `CompilationOutcome` with `ok` / `error` / `rule_id` / `error_payload`.
+- `app/core/test_compiler.py` — 53 tests.
+- `app/core/test_rule_engine.py` — 36 tests.
+
+### Changed
+- `app/core/rule_engine.py` — documented and implemented the combination
+  semantics: `matched_rules` = every matched id in evaluation order;
+  `reason_codes` = ordered, de-duplicated (first occurrence wins), never
+  empty; `decision` = the `stop` rule's decision when one stopped, else the
+  most severe matched decision (`DECLINE > HOLD > APPROVE`), else the
+  ruleset `default`; `freeze` only when the final decision is `DECLINE` and
+  a matched `DECLINE` rule carried `freeze: true`.
+  Added `required_facts_for_response()` and `build_response_facts()` for the
+  §8.2 response `facts` payload: every keyword an ENABLED rule reads, `null`
+  for missing, never `event.*`, never a disabled rule's keyword, never an
+  unreferenced keyword.
+- `app/core/contracts.py` — `RuleEvaluationResult` gained `response_facts`;
+  `to_response_payload()` emits it.
+- `app/core/session_manager_integration.py` — added the §1.8 compilation call
+  sites: `apply_session_start_ruleset()` and `apply_rules_update_ruleset()`,
+  plus `COMPILATION_FAILED_STATUS = 422` and
+  `COMPILATION_FAILED_BODY = {"error": "COMPILATION_FAILED"}`.
+  `run_steps_4_to_6` now returns the §8.2 `facts` payload and preserves it
+  through the hold-capacity downgrade.
+- `app/core/check_imports.py` — `compiler` added to the layering
+  (`contracts`, `ast_nodes`, `keywords`, `operators`).
+
+### Fixed
+- The parser's outcome regex used to bleed the outcome phrase into the
+  condition ("as an account takeover" became a condition clause). The
+  translation block was rewritten around a position-based `_read_outcome()`
+  that blanks the outcome spans in place.
+- A parenthesised four-kind list ("either ... or ... or ... or ...") was split
+  on its own internal commas; `_protect_parens()` / `_restore_parens()` now
+  shield bracketed groups before clause splitting.
+- "either … or" used to split the whole sentence and produce
+  `any[all[…], …]` instead of `all[…, …, any[…]]`; the parser now splits into
+  clauses first and handles either/or per clause.
+- "or more" ("1 or more outgoing payments") was mistaken for the group's
+  closing "or"; such `or`s are now filtered out.
+- A rule whose text states no condition produced the message "The text
+  states no condition" even when the real problem was an unknown keyword; the
+  message now names the failing keyword.
+
+### Verification
+- `py313/bin/python -m pytest app/core/ -q` → 353 passed.
+- `app/core/check_imports.py` → exit 0, "PASS import graph is acyclic".
+- The compiler reproduces the **published** ASTs of R-ATO-02 and R-ATO-03
+  byte-for-byte (Rule Language PDF page 8) from the Night 0 English text, in
+  both the R-1 and the R-2 rulesets.
+- Night 0 end-to-end, seq 6 TRANSFER → `HOLD`, reason codes
+  `["ACCOUNT_TAKEOVER"]`, matched `["R-ATO-03"]`, no freeze, and exactly the
+  published facts:
+  `{f.mins_since_sim_swap: 15, counterparty.is_new: true,
+    f.out_count_10m: 0, f.failed_logins_45m: 2}`.
+- A 60000 Taka variant of the same transfer declines via R-ATO-02, freezes
+  the account, and stops before R-ATO-03 is evaluated.
+- SHA-256 cache: identical rule text hits the cache (first compile 11.4 ms,
+  second 0.1 ms); the key changes with the compiler version and ignores
+  whitespace differences.
+- 422 fallback: a failed `SESSION_START` still creates the session with its
+  accounts and config but an empty ruleset (so every event gets the default
+  `APPROVE` / `NONE`); a failed `RULES_UPDATE` returns 422 and keeps the
+  previously active compiled ruleset object in force.
+
+### Notes
+- No LLM client library or API key exists in this environment, so the
+  compiler ships with the deterministic parser as its default provider and
+  the pluggable `LLMClient` seam for the hosted-API path. The strict
+  validator is provider-independent and always runs.
+- A failed event still consumes its `seq` turn; a duplicate delivery of that
+  `seq` must return the same 422. That ledger is owned by the session
+  manager — `session_manager_integration.py` documents the call site but
+  does not own it.
+- `f.mins_since_sim_swap` and `f.failed_logins_45m` are read from
+  `SessionHistoryItem.raw`, so a session manager that builds history without
+  the original payload will silently produce `null` / `0` for them.
+

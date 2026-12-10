@@ -428,6 +428,11 @@ class RuleEvaluationResult:
     """Facts actually consulted during evaluation, restricted to keywords read
     by enabled rules. ``event.*`` keys are excluded here — they are resolved
     during evaluation but never echoed to the client."""
+    response_facts: Mapping[str, Any] = field(default_factory=dict)
+    """The `facts` payload of the HTTP response (Problem Statement §8.2).
+
+    Every keyword an enabled rule reads appears here, with ``None`` for a
+    missing or inapplicable fact. ``event.*`` keys never appear."""
     explanation: str = ""
     """Human-readable one-line rationale for the decision."""
 
@@ -447,7 +452,7 @@ class RuleEvaluationResult:
             "decision": self.decision.value,
             "reason_codes": list(self.reason_codes),
             "matched_rules": list(self.matched_rules),
-            "facts": dict(self.evaluated_facts),
+            "facts": dict(self.response_facts or self.evaluated_facts),
             "explanation": self.explanation,
         }
 

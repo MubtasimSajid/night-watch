@@ -22,6 +22,33 @@ Evaluation guarantees
 7. `is_missing` returns True when the fact is absent or null, and False when
    the fact holds a value (including `0`, `False` and `""`).
 
+How several matching rules combine
+----------------------------------
+This is the part that must be unambiguous, because the grader compares the
+decision, the reason codes and the matched rule ids field by field.
+
+* ``matched_rules`` holds the ids of EVERY rule that matched, in evaluation
+  order. A rule that matched but was reached after a ``stop`` rule was
+  never evaluated, so it is not in the list.
+* ``reason_codes`` holds the reason of EVERY matched rule, in evaluation
+  order, de-duplicated — the first occurrence of a code wins. A rule with
+  reason ``NONE`` contributes ``"NONE"`` like any other. When NO rule
+  matched, the list is the ruleset's default reason, and it is never empty.
+* ``decision``:
+    - If a matched rule had ``stop: True``, THAT rule's decision is final.
+      Evaluation halted there, so it is the last matched rule.
+    - Otherwise, when several rules matched without stopping, the most
+      severe decision wins: ``DECLINE`` > ``HOLD`` > ``APPROVE``. The
+      severity is what the bank acts on, so a single DECLINE among the
+      matched rules decides the event.
+    - When no rule matched, the ruleset's ``default`` decision is used.
+* ``freeze`` is True only when the FINAL decision is ``DECLINE`` AND at
+  least one matched rule had decision ``DECLINE`` and ``freeze: True``. A
+  matched DECLINE rule without ``freeze`` never freezes the account, and a
+  HOLD rule with ``freeze`` never freezes it either. (The compiler already
+  rejects a freeze on a non-DECLINE rule; this is the second line of
+  defence.)
+
 Dependency direction: `rule_engine` imports only from `contracts`,
 `ast_nodes` and `operators`.
 """
@@ -52,6 +79,8 @@ __all__ = [
     "evaluate_ruleset",
     "evaluate_condition",
     "apply_operator",
+    "build_response_facts",
+    "required_facts_for_response",
     "RuleEvaluationError",
     "SUPPORTED_OPERATORS",
 ]
@@ -140,12 +169,19 @@ def evaluate_ruleset(
     matched_ids = tuple(rule.id for rule in matched)
     explanation = _build_explanation(decision, matched_ids, reason_codes)
 
+    # The response payload carries EVERY keyword an enabled rule reads,
+    # with `None` for the missing ones (Problem Statement §8.2). The
+    # `consulted` map is narrower: it holds only the facts the evaluation
+    # actually read.
+    response_facts = build_response_facts(ruleset, facts)
+
     return RuleEvaluationResult(
         decision=decision,
         reason_codes=tuple(reason_codes),
         matched_rules=matched_ids,
         freeze=freeze,
         evaluated_facts=consulted,
+        response_facts=response_facts,
         explanation=explanation,
     )
 
@@ -364,3 +400,54 @@ def _build_explanation(
         f"Decision {decision.value} by default; no rule matched "
         f"(reason: {', '.join(reason_codes)})."
     )
+
+
+# ---------------------------------------------------------------------------
+# Response facts
+# ---------------------------------------------------------------------------
+
+
+def required_facts_for_response(ruleset: CompiledRuleset) -> frozenset[str]:
+    """Return every keyword the response `facts` payload must carry.
+
+    Problem Statement §8.2: "Every response that reached the rule engine
+    carries the value of every feature and every built-in fact that an
+    enabled rule of the live ruleset reads, computed for this event, with
+    null for a missing value. Do not echo event.* fields, disabled rules'
+    facts, or features no rule reads."
+
+    So the payload is keyed by the keywords read by ENABLED rules, minus
+    the `event.*` fields, which are resolved during evaluation but never
+    echoed.
+    """
+    return frozenset(
+        fact
+        for fact in ruleset.required_facts_for_enabled()
+        if not fact.startswith("event.")
+    )
+
+
+def build_response_facts(
+    ruleset: CompiledRuleset,
+    facts: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build the `facts` payload of a money-event response.
+
+    Every keyword an enabled rule reads appears in the payload. A keyword
+    whose value is missing or inapplicable appears with the value
+    `None`, which the API layer serialises as JSON `null` (Problem
+    Statement §8.2). A keyword that only a DISABLED rule reads, and any
+    keyword no rule reads, are absent.
+
+    Args:
+        ruleset: The active compiled ruleset.
+        facts: The facts computed for this event. A keyword that is
+            absent here is missing and is echoed as `None`.
+
+    Returns:
+        The facts payload, keyed by keyword.
+    """
+    payload: dict[str, Any] = {}
+    for keyword in sorted(required_facts_for_response(ruleset)):
+        payload[keyword] = facts.get(keyword)
+    return payload

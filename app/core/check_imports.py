@@ -27,7 +27,15 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 CORE = ROOT / "app" / "core"
-TARGETS = ("keywords", "contracts", "ast_nodes", "operators", "feature_extractor", "rule_engine")
+TARGETS = (
+    "keywords",
+    "contracts",
+    "ast_nodes",
+    "operators",
+    "feature_extractor",
+    "compiler",
+    "rule_engine",
+)
 
 #: The internal core modules each target is ALLOWED to import.
 ALLOWED: dict[str, set[str]] = {
@@ -36,6 +44,7 @@ ALLOWED: dict[str, set[str]] = {
     "ast_nodes": {"contracts", "keywords"},
     "operators": set(),
     "feature_extractor": {"contracts", "keywords"},
+    "compiler": {"contracts", "ast_nodes", "keywords", "operators"},
     "rule_engine": {"contracts", "ast_nodes", "operators"},
 }
 
@@ -112,6 +121,7 @@ def main() -> int:
     # Import order smoke test in both directions.
     import app.core.ast_nodes  # noqa: F401
     import app.core.ast_nodes as _ast_nodes  # noqa: F401
+    import app.core.compiler  # noqa: F401
     import app.core.contracts  # noqa: F401
     import app.core.feature_extractor  # noqa: F401
     import app.core.keywords  # noqa: F401
