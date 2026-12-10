@@ -28,4 +28,4 @@ RUN python -c "from app.main import app; print('Night Watch import OK')"
 # Single worker: in-memory session state must not be split across processes.
 EXPOSE 8000
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]

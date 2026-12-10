@@ -105,6 +105,19 @@ def create_app(manager: SessionManager | None = None) -> FastAPI:
         if account_outcome.event is None:
             return _error(account_outcome.error_code or "UNKNOWN_ACCOUNT")
 
+        # Step 7 — SESSION_START must open a session at seq == 1.
+        # A SESSION_START for a new session at any other seq can never be
+        # satisfied (there is no earlier event to wait for), so it is
+        # rejected here rather than burning the whole gap timeout and
+        # creating a phantom stale seq 1. A SESSION_START at seq == 1 for
+        # an already-started session falls through to the idempotency path.
+        if (
+            event.type == "SESSION_START"
+            and event.seq != 1
+            and not active_manager.is_started(event.session_id)
+        ):
+            return _error("INVALID_FIELD")
+
         # Validation passed: hand the event to the session manager.
         status, response_body = await active_manager.process_event(payload)
         return JSONResponse(status_code=status, content=response_body)
