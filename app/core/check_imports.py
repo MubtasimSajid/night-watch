@@ -1,4 +1,21 @@
-"""Architectural check: verifies the core modules form an acyclic import graph."""
+"""Architectural check: verifies the core modules form an acyclic import graph.
+
+Layering (each layer may only import from the layers below it):
+
+    keywords            no internal core dependencies
+      ^
+    contracts           keywords
+      ^
+    ast_nodes           contracts, keywords
+      ^
+    operators           no internal core dependencies
+    feature_extractor   contracts, keywords
+    rule_engine         contracts, ast_nodes, operators
+
+`contracts.py` is the shared type home. `keywords.py` is the keyword
+catalog. Neither may import any other core module beyond what is listed
+above, and no module may import itself transitively.
+"""
 
 from __future__ import annotations
 
@@ -10,16 +27,42 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 CORE = ROOT / "app" / "core"
-TARGETS = ("contracts", "feature_extractor", "rule_engine")
+TARGETS = (
+    "keywords",
+    "contracts",
+    "ast_nodes",
+    "operators",
+    "feature_extractor",
+    "compiler",
+    "rule_engine",
+)
+
+#: The internal core modules each target is ALLOWED to import.
+ALLOWED: dict[str, set[str]] = {
+    "keywords": set(),
+    "contracts": {"keywords"},
+    "ast_nodes": {"contracts", "keywords"},
+    "operators": set(),
+    "feature_extractor": {"contracts", "keywords"},
+    "compiler": {"contracts", "ast_nodes", "keywords", "operators"},
+    "rule_engine": {"contracts", "ast_nodes", "operators"},
+}
 
 
 def internal_deps(path: Path) -> set[str]:
+    """Return the internal core modules that `path` imports."""
     tree = ast.parse(path.read_text(encoding="utf-8"))
     deps: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
-            if node.level == 1 and node.module:
-                deps.add(node.module.split(".")[-1])
+            if node.level == 1:
+                if node.module:
+                    # `from .contracts import X`
+                    deps.add(node.module.split(".")[-1])
+                else:
+                    # `from . import keywords as _keywords`
+                    for alias in node.names:
+                        deps.add(alias.name.split(".")[-1])
             elif node.module and node.module.startswith("app.core"):
                 deps.add(node.module.split(".")[-1])
         elif isinstance(node, ast.Import):
@@ -43,21 +86,19 @@ def main() -> int:
         graph[name] = deps
         print(f"{name:20} -> {', '.join(sorted(deps)) if deps else '(none)'}")
 
-    # contracts must depend on no other core module.
-    if graph.get("contracts"):
-        print("FAIL  contracts.py must not import any other core module")
-        failures += 1
-    else:
-        print("PASS  contracts.py has no internal core dependencies")
-
-    # feature_extractor and rule_engine must only depend on contracts.
-    for name in ("feature_extractor", "rule_engine"):
-        illegal = graph.get(name, set()) - {"contracts"}
+    # Each module may only import the modules the layering allows.
+    for name, allowed in ALLOWED.items():
+        if name not in graph:
+            continue
+        illegal = graph[name] - allowed
         if illegal:
-            print(f"FAIL  {name}.py imports {sorted(illegal)}; only 'contracts' is allowed")
+            print(
+                f"FAIL  {name}.py imports {sorted(illegal)}; "
+                f"only {sorted(allowed) or '(none)'} is allowed"
+            )
             failures += 1
         else:
-            print(f"PASS  {name}.py depends only on contracts")
+            print(f"PASS  {name}.py imports only allowed modules")
 
     # Cycle detection over the whole graph.
     def reaches(start: str, target: str, seen: set[str]) -> bool:
@@ -78,11 +119,16 @@ def main() -> int:
         print("PASS  import graph is acyclic")
 
     # Import order smoke test in both directions.
+    import app.core.ast_nodes  # noqa: F401
+    import app.core.ast_nodes as _ast_nodes  # noqa: F401
+    import app.core.compiler  # noqa: F401
     import app.core.contracts  # noqa: F401
     import app.core.feature_extractor  # noqa: F401
+    import app.core.keywords  # noqa: F401
+    import app.core.operators  # noqa: F401
     import app.core.rule_engine  # noqa: F401
 
-    print("PASS  runtime import of contracts -> feature_extractor -> rule_engine")
+    print("PASS  runtime import of every core module")
 
     return 1 if failures else 0
 

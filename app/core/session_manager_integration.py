@@ -2,7 +2,8 @@
 Night Watch — Session Manager integration reference.
 
 This module documents the exact call sites for Steps 4-6 of the 7-step
-decision pipeline. It is a REFERENCE SNIPPET for the team to lift into
+decision pipeline, and the two compilation call sites (`SESSION_START` and
+`RULES_UPDATE`). It is a REFERENCE SNIPPET for the team to lift into
 `session_manager.py`; the state types it references (`SessionState`,
 `AccountState`) are owned by the session manager and are shown here only as
 protocol stubs so this file remains importable and testable in isolation.
@@ -15,6 +16,18 @@ Pipeline placement (spec.md §4):
     Step 5  hold capacity check
     Step 6  freeze action
     Step 7  ledger & history commit
+
+Compilation placement (Rule Language §1.8):
+    SESSION_START   compile config.rules; on failure the night exists with
+                    its config and accounts but NO rules, so every later
+                    event gets the ruleset's default.
+    RULES_UPDATE    compile the replacement ruleset; on failure the
+                    PREVIOUS ruleset stays in force.
+
+A 422 is unlike a 400: it DOES consume the event's seq turn, and a
+duplicate of that seq gets the same 422 (spec.md §2, Rule Language §1.8).
+The session manager owns the completed-seq ledger that makes that work;
+this module owns the ruleset side of it.
 """
 
 from __future__ import annotations
@@ -23,6 +36,11 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Mapping
 
+from .compiler import (
+    CompilationOutcome,
+    compile_rules_update,
+    compile_session_start,
+)
 from .contracts import (
     CompiledRuleset,
     Decision,
@@ -31,9 +49,23 @@ from .contracts import (
     SessionHistoryItem,
 )
 from .feature_extractor import compute_facts
-from .rule_engine import evaluate_ruleset
+from .rule_engine import build_response_facts, evaluate_ruleset
 
-__all__ = ["AccountState", "SessionState", "run_steps_4_to_6"]
+__all__ = [
+    "AccountState",
+    "SessionState",
+    "run_steps_4_to_6",
+    "apply_session_start_ruleset",
+    "apply_rules_update_ruleset",
+    "COMPILATION_FAILED_STATUS",
+    "COMPILATION_FAILED_BODY",
+]
+
+#: The HTTP status of a failed compilation (Problem Statement §8.4).
+COMPILATION_FAILED_STATUS = 422
+
+#: The HTTP body of a failed compilation (Problem Statement §8.4).
+COMPILATION_FAILED_BODY: dict[str, str] = {"error": "COMPILATION_FAILED"}
 
 
 @dataclass
@@ -136,6 +168,7 @@ def run_steps_4_to_6(
                 matched_rules=result.matched_rules,
                 freeze=False,
                 evaluated_facts=result.evaluated_facts,
+                response_facts=result.response_facts,
                 explanation=(
                     f"Decision APPROVE: hold capacity for hour {bucket} exhausted "
                     f"({used}/{session.hold_capacity_per_hour}); "
@@ -153,8 +186,91 @@ def run_steps_4_to_6(
         account.frozen = True
         actions.append({"type": "FREEZE", "account_id": account.account_id})
 
-    # Response `facts` = only keywords read by enabled rules. `event.*` keys
-    # are excluded by construction.
-    response_facts = dict(result.evaluated_facts)
+    # Response `facts` = every keyword read by an enabled rule, with null
+    # for the missing ones (Problem Statement §8.2). `event.*` keys are
+    # excluded by construction.
+    response_facts = build_response_facts(session.ruleset, facts)
 
     return result, actions, response_facts
+
+
+# ---------------------------------------------------------------------------
+# Compilation call sites (Rule Language §1.8)
+# ---------------------------------------------------------------------------
+
+
+def apply_session_start_ruleset(
+    session: "SessionState",
+    raw_ruleset: Mapping[str, Any] | None,
+) -> tuple[int, dict[str, Any], CompiledRuleset]:
+    """Compile the ruleset a `SESSION_START` carries and install it.
+
+    Rule Language §1.8: "After a failed SESSION_START the night exists
+    with its config and accounts but no rules: every event that reaches
+    the rule engine gets the ruleset's default."
+
+    So on failure the session is still created — with its config and its
+    accounts — but it has NO compiled rules. The empty ruleset's default
+    then decides every event of the night.
+
+    Args:
+        session: The session being created. Its accounts and config are
+            already set; this function only decides the ruleset.
+        raw_ruleset: The `config.rules` of the `SESSION_START`.
+
+    Returns:
+        A tuple of (http status, response body, the active ruleset).
+        On success the status is 200 and the body is the plain ACK. On
+        failure the status is 422 and the body is
+        `{"error": "COMPILATION_FAILED"}`.
+    """
+    outcome = compile_session_start(raw_ruleset)
+    if outcome.ok:
+        session.ruleset = outcome.ruleset  # type: ignore[assignment]
+        return 200, _ack_body(), session.ruleset
+
+    # The night exists, but with no rules. An empty ruleset answers every
+    # event with its default.
+    session.ruleset = CompiledRuleset()
+    return COMPILATION_FAILED_STATUS, dict(COMPILATION_FAILED_BODY), session.ruleset
+
+
+def apply_rules_update_ruleset(
+    session: "SessionState",
+    raw_ruleset: Mapping[str, Any] | None,
+) -> tuple[int, dict[str, Any], CompiledRuleset]:
+    """Compile the ruleset a `RULES_UPDATE` carries and install it.
+
+    Rule Language §1.8: "After a failed RULES_UPDATE the previous ruleset
+    stays in force."
+
+    On success the new ruleset replaces the old one wholesale — a
+    `RULES_UPDATE` is a COMPLETE new ruleset, not a patch (Rule Language
+    §1.8's Night 0 example).
+
+    Args:
+        session: The session whose ruleset is being replaced.
+        raw_ruleset: The `rules` of the `RULES_UPDATE`.
+
+    Returns:
+        A tuple of (http status, response body, the active ruleset).
+        On failure the status is 422 and the session keeps the ruleset it
+        already had.
+    """
+    outcome = compile_rules_update(raw_ruleset)
+    if outcome.ok:
+        session.ruleset = outcome.ruleset  # type: ignore[assignment]
+        return 200, _ack_body(), session.ruleset
+
+    # The previous ruleset stays in force.
+    return COMPILATION_FAILED_STATUS, dict(COMPILATION_FAILED_BODY), session.ruleset
+
+
+def _ack_body() -> dict[str, Any]:
+    """The plain ACK of a non-money event (Problem Statement §8.2)."""
+    return {
+        "decision": "ACK",
+        "reason_codes": ["NONE"],
+        "matched_rules": [],
+        "actions": [],
+    }

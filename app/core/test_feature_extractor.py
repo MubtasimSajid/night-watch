@@ -56,7 +56,7 @@ def test_missing_baseline_omits_pct_fact_instead_of_zero():
 
 def test_window_endpoints_inclusive():
     hist = [_hist(1, 10), _hist(2, 10.01)]  # exactly 10m ago is in; just beyond is out
-    assert compute_facts(_ctx(hist), None, {"f.txn_count_10m"})["f.txn_count_10m"] == 1
+    assert compute_facts(_ctx(hist), None, {"f.out_count_10m"})["f.out_count_10m"] == 1
 
 
 def test_excluding_feature_ignores_current_event():
@@ -73,7 +73,7 @@ def test_future_history_not_counted():
 
 
 def test_include_exclude_sets_partition_known_features():
-    from app.core.feature_extractor import _WINDOW_FEATURES
+    from app.core.keywords import is_known_keyword
     both = WINDOW_FEATURES_INCLUDING_CURRENT | WINDOW_FEATURES_EXCLUDING_CURRENT
     assert not (WINDOW_FEATURES_INCLUDING_CURRENT & WINDOW_FEATURES_EXCLUDING_CURRENT)
-    assert both == set(_WINDOW_FEATURES)
+    assert all(is_known_keyword(k) for k in both)

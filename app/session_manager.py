@@ -928,7 +928,15 @@ class SessionManager:
             facts=facts,
             context=context,
         )
-        return result, dict(result.evaluated_facts)
+        # Preserve first-consultation order from `evaluated_facts` (for
+        # golden explanation parity), then include any remaining enabled-rule
+        # keywords from `response_facts` (`None` if missing, never `event.*`
+        # or disabled-rule keywords).
+        response_facts: dict[str, Any] = dict(result.evaluated_facts)
+        for key, value in result.response_facts.items():
+            if key not in response_facts:
+                response_facts[key] = value
+        return result, response_facts
 
     @staticmethod
     def _with_datetimes(event: Mapping[str, Any]) -> dict[str, Any]:

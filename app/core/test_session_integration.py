@@ -72,7 +72,7 @@ def test_step4_declines_and_freezes_on_confirmed_fraud_payee():
     rules = [
         _rule(
             "R-FRAUD-01", 10, Decision.DECLINE, "CONFIRMED_FRAUD_PAYEE",
-            CompiledCondition.leaf("counterparty.is_confirmed_fraud", "eq", True),
+            CompiledCondition.leaf("counterparty.confirmed_fraud", "eq", True),
             stop=True, freeze=True,
         ),
     ]
@@ -89,7 +89,7 @@ def test_step4_declines_and_freezes_on_confirmed_fraud_payee():
     assert result.freeze is True
     assert actions == [{"type": "FREEZE", "account_id": "ACC1"}]
     assert account.frozen is True
-    assert facts == {"counterparty.is_confirmed_fraud": True}
+    assert facts == {"counterparty.confirmed_fraud": True}
     assert "event." not in "".join(facts)
 
 
@@ -112,7 +112,7 @@ def test_step5_downgrades_hold_to_approve_when_capacity_exhausted():
     rules = [
         _rule(
             "R-VEL-01", 5, Decision.HOLD, "VELOCITY_SUSPICIOUS",
-            CompiledCondition.leaf("f.txn_count_1h", "gte", 3),
+            CompiledCondition.leaf("f.out_count_30m", "gte", 3),
         ),
     ]
     session = _session(rules, hold_capacity=2, holds={session_dhaka_hour(): 2})
@@ -135,7 +135,7 @@ def test_step5_increments_hold_counter_when_capacity_available():
     rules = [
         _rule(
             "R-VEL-01", 5, Decision.HOLD, "VELOCITY_SUSPICIOUS",
-            CompiledCondition.leaf("f.txn_count_1h", "gte", 3),
+            CompiledCondition.leaf("f.out_count_30m", "gte", 3),
         ),
     ]
     session = _session(rules, hold_capacity=2)
@@ -156,7 +156,7 @@ def test_step6_no_freeze_when_decline_rule_did_not_request_it():
     rules = [
         _rule(
             "R-SOFT-01", 5, Decision.DECLINE, "SOFT_DECLINE",
-            CompiledCondition.leaf("f.txn_count_1h", "gte", 3),
+            CompiledCondition.leaf("f.out_count_30m", "gte", 3),
             freeze=False,
         ),
     ]
@@ -178,7 +178,7 @@ def test_no_matching_rule_uses_ruleset_default():
     rules = [
         _rule(
             "R-NEVER", 5, Decision.DECLINE, "NEVER",
-            CompiledCondition.leaf("f.txn_count_1h", "gte", 9999),
+            CompiledCondition.leaf("f.out_count_30m", "gte", 9999),
         ),
     ]
     session = _session(rules)
@@ -198,7 +198,7 @@ def test_history_is_passed_immutably_and_excludes_current_event():
     rules = [
         _rule(
             "R-VEL-01", 5, Decision.HOLD, "VELOCITY_SUSPICIOUS",
-            CompiledCondition.leaf("f.txn_count_1h", "gte", 2),
+            CompiledCondition.leaf("f.out_count_30m", "gte", 2),
         ),
     ]
     session = _session(rules)
@@ -215,8 +215,8 @@ def test_history_is_passed_immutably_and_excludes_current_event():
     )
 
     # One prior event in the last hour; the current event is excluded from
-    # f.txn_count_1h (it is not an "including current" feature).
-    assert facts["f.txn_count_1h"] == 1
+    # f.out_count_30m (it is not an "including current" feature).
+    assert facts["f.out_count_30m"] == 1
     assert result.decision == Decision.APPROVE
 
 

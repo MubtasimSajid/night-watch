@@ -5,15 +5,23 @@ Single source of truth for every type that crosses a module boundary between
 `session_manager.py`, `feature_extractor.py`, `rule_engine.py` and `compiler.py`.
 
 Import direction (acyclic by construction):
-    contracts  <-  feature_extractor
-    contracts  <-  rule_engine
-    contracts  <-  compiler
+    keywords      <-  contracts
+    keywords      <-  ast_nodes
+    keywords      <-  feature_extractor
+    contracts     <-  ast_nodes
+    contracts     <-  feature_extractor
+    contracts     <-  rule_engine
+    contracts     <-  compiler
+    ast_nodes     <-  rule_engine
+    operators     <-  rule_engine
     feature_extractor  <-  session_manager
     rule_engine        <-  session_manager
 
-`contracts.py` MUST NOT import any other Night Watch module. It depends only on
-the Python standard library (and optionally Pydantic for validation helpers),
-which is what guarantees zero circular imports.
+`contracts.py` MUST NOT import any Night Watch module except `keywords`, the
+leaf keyword catalog. Everything else it depends on is the Python standard
+library (and optionally Pydantic for validation helpers), which is what
+guarantees zero circular imports. `app/core/check_imports.py` enforces this
+layering, and `app/core/test_architecture.py` runs that check under pytest.
 
 Concrete event payloads are plain `dict[str, Any]` (already validated by
 `session_manager` against the §2 validation order). They are intentionally NOT
@@ -27,6 +35,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from typing import Any, Literal, Mapping, Sequence
+
+from . import keywords as _keywords
 
 __all__ = [
     "Decision",
@@ -42,6 +52,7 @@ __all__ = [
     "CURRENT_EVENT_SEQ",
     "BUILTIN_FACT_KEYS",
     "FEATURE_KEY_PREFIX",
+    "FEATURE_KEYS",
     "WINDOW_FEATURES_INCLUDING_CURRENT",
     "WINDOW_FEATURES_EXCLUDING_CURRENT",
 ]
@@ -417,6 +428,11 @@ class RuleEvaluationResult:
     """Facts actually consulted during evaluation, restricted to keywords read
     by enabled rules. ``event.*`` keys are excluded here — they are resolved
     during evaluation but never echoed to the client."""
+    response_facts: Mapping[str, Any] = field(default_factory=dict)
+    """The `facts` payload of the HTTP response (Problem Statement §8.2).
+
+    Every keyword an enabled rule reads appears here, with ``None`` for a
+    missing or inapplicable fact. ``event.*`` keys never appear."""
     explanation: str = ""
     """Human-readable one-line rationale for the decision."""
 
@@ -436,7 +452,7 @@ class RuleEvaluationResult:
             "decision": self.decision.value,
             "reason_codes": list(self.reason_codes),
             "matched_rules": list(self.matched_rules),
-            "facts": dict(self.evaluated_facts),
+            "facts": dict(self.response_facts or self.evaluated_facts),
             "explanation": self.explanation,
         }
 
@@ -448,35 +464,33 @@ class RuleEvaluationResult:
 #: Built-in fact keywords (non-``f.*``) that the extractor may produce.
 #: The response `facts` payload may only contain keywords from this table or
 #: from the ``f.*`` namespace.
-BUILTIN_FACT_KEYS: frozenset[str] = frozenset(
-    {
-        "account.balance",
-        "account.frozen",
-        "account.is_new",
-        "txn.hour",
-        "txn.day_of_week",
-        "txn.amount",
-        "txn.amount_pct_of_monthly_avg",
-        "txn.geo_is_home",
-        "txn.geo_country",
-        "counterparty.is_confirmed_fraud",
-        "counterparty.first_seen_days_ago",
-        "counterparty.is_new",
-        "counterparty.is_self",
-        "counterparty.account_id",
-        "counterparty.rail",
-        "device.is_new",
-        "device.id",
-        "session.event_count",
-        "session.amount_sum_1h",
-    }
-)
+#:
+#: This is the Rule Language §2 "Built-in facts" table, transcribed in
+#: `keywords.py`. It is re-exported here (rather than redefined) so that
+#: `keywords` remains the single source of truth and the two tables cannot
+#: drift apart.
+BUILTIN_FACT_KEYS: frozenset[str] = frozenset(_keywords.BUILTIN_FACTS)
 
 #: Prefix identifying sliding-window features.
 FEATURE_KEY_PREFIX = "f."
 
+#: Every feature keyword of Rule Language §2, including the concrete
+#: expansions of the parameterized ``{N}`` windows.
+FEATURE_KEYS: frozenset[str] = frozenset(
+    set(_keywords.FEATURES)
+    | {
+        expanded
+        for template, windows in _keywords.PARAMETERIZED_FEATURES.items()
+        for window in windows
+        for expanded in (template.replace("{N}", str(window)),)
+    }
+)
+
 #: Features whose window INCLUDES the current event (inclusive current-event
 #: semantics). Mirrors spec.md §6 "Include vs. Exclude Current Event".
+#:
+#: Rule Language §2 says of each of these: "The current event also counts if
+#: it qualifies."
 WINDOW_FEATURES_INCLUDING_CURRENT: frozenset[str] = frozenset(
     {
         "f.agents_90m",
@@ -489,25 +503,6 @@ WINDOW_FEATURES_INCLUDING_CURRENT: frozenset[str] = frozenset(
 )
 
 #: Every other ``f.*`` feature EXCLUDES the current event.
-WINDOW_FEATURES_EXCLUDING_CURRENT: frozenset[str] = frozenset(
-    {
-        "f.txn_count_10m",
-        "f.txn_count_1h",
-        "f.out_sum_30m",
-        "f.out_sum_24h",
-        "f.max_out_24h",
-        "f.distinct_cp_1h",
-        "f.distinct_cp_24h",
-        "f.new_cp_count_24h",
-        "f.senders_60m",
-        "f.senders_1h",
-        "f.card_count_24h",
-        "f.failed_auth_count_15m",
-        "f.failed_auth_count_1h",
-        "f.sim_swap_24h",
-        "f.device_change_24h",
-        "f.password_reset_24h",
-        "f.beneficiary_add_24h",
-        "f.night_ratio_24h",
-    }
+WINDOW_FEATURES_EXCLUDING_CURRENT: frozenset[str] = (
+    FEATURE_KEYS - WINDOW_FEATURES_INCLUDING_CURRENT
 )

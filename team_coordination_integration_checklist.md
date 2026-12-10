@@ -476,41 +476,23 @@ COMPILATION_FAILED = "COMPILATION_FAILED"
 
 ---
 
-## ⚠️ OPEN DEPENDENCIES ON PERSON 2 / PERSON 3 (blocking the golden 100% assertion)
+## Person 2 — Phase 1–4 Deliverables (Rule Compiler, AST Engine & §2 Feature Catalog)
 
-These are **not** Person 1's to fix. They are recorded here so they are not lost.
-
-- [ ] **Person 2 — three golden fact keywords do not exist yet.**
-      `Night_Watch_Night_0.json` (seq=6) expects the facts
-      `f.mins_since_sim_swap`, `f.out_count_10m` and `f.failed_logins_45m`.
-      None of the three is in the `app/core/contracts.py` keyword table, and
-      `compute_facts` **silently returns `{}`** for an unknown `f.*` keyword
-      (verified) — so a rule reading any of them never matches, and the golden
-      `HOLD` for `seq=6` can never be produced. Closest existing keywords:
-      `f.txn_count_10m` (money-out count in 10 min), `f.sim_swap_24h`, and
-      `f.failed_auth_count_15m` / `_1h` — but the last counts **`PASSWORD_RESET`**,
-      not **failed `LOGIN`s**, which is what the golden needs.
-- [ ] **Person 3 — `app/core/compiler.py` is not merged.** Until it lands, the
-      session manager uses a local stub: no English rule is evaluated and every money
-      event takes the ruleset's `default` path. The stub honours the default
-      decision and reason, so a `RULES_UPDATE` still changes the fallback behaviour.
-      No change to `session_manager` is needed when the real compiler arrives.
-- [ ] **Person 2 — `account.frozen` fact.** `feature_extractor` reads
-      `event["account"]["frozen"]`, but money events never carry an `account` block,
-      so the fact is always missing. The authoritative value lives in the
-      **ledger** (`AccountState.frozen`). If a rule needs it, the extraction
-      context needs a way to expose it.
+- [x] `app/core/keywords.py` — complete §2 keyword catalog (36 `event.*` fields, 8 built-in facts, 49 features including `f.mins_since_sim_swap`, `f.out_count_10m`, `f.failed_logins_45m`, and parameterized `{N}` windows).
+- [x] `app/core/ast_nodes.py` & `app/core/operators.py` — typed AST nodes (depth ≤ 5) and strict §1.4 operators (`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `not_in`, `contains_any` with Unicode NFC + lowercase, `is_missing`; `bool` never treated as `int`; missing/type-mismatched facts always `False` except `is_missing`).
+- [x] `app/core/compiler.py` — deterministic English-to-AST fast-path parser (`< 5 ms`) + optional LLM fallback (`StructuredLLMClient`), SHA-256 compilation cache keyed by normalized rule text + version, strict AST validator, and exact `422 COMPILATION_FAILED` semantics (`SESSION_START` fallback to default, `RULES_UPDATE` preserves prior ruleset).
+- [x] `app/core/rule_engine.py` & `app/core/feature_extractor.py` — priority + ASCII `id` sorting, `stop` flag, `response_facts` filtered to enabled-rule non-`event.*` keywords (`None` if missing), and wired directly into `app/session_manager.py`.
+- [x] `tests/test_compiler_and_rules_phase4.py` — 100% 7/7 `Night_Watch_Night_0.json` end-to-end parity (including `R-1`, OOO wave `[4, 3]`, `R-2`, `HOLD by R-ATO-03`), `neq`/`not_in` on missing facts, `bool != int`, Unicode NFC Bangla/Banglish/English `contains_any`, `422` caching on `RULES_UPDATE`, and unlisted `f.*` keyword runtime missing behavior.
 
 ---
 
 ## Pre-Submission Verification Checklist (Complete by 9:45 PM)
-- [ ] `GET /health` returns `200` `{"status": "ok"}` in `< 1s`.
-- [ ] `Night_Watch_Night_0.json` passes 100% of assertions (every status code, decision, reason_code, matched_rule, action, balance_after, and fact value).
-      *Phase 1 covers acceptance (HTTP status) + non-money ACK bodies. Full decision assertions need the Person 2 rule engine.*
-- [ ] Out-of-order test: sending `seq=4` then `seq=3` within 100ms processes `seq=3` first and returns both accurately.
-- [ ] Dropped event test: skipping `seq=3` waits ~1500ms, processes `seq=4`, and returns `409 STALE_SEQ` if `seq=3` arrives 4s later.
-- [ ] Idempotency test: resending `seq=3` with identical payload returns exact original response even after `RULES_UPDATE`; resending with modified payload returns `409 PAYLOAD_MISMATCH`.
-- [ ] Freeze + Money-in test: frozen account declines `TRANSFER` with `ACCOUNT_FROZEN`, accepts `SALARY_CREDIT`, and stays frozen afterward.
-- [ ] Analyst verdict test: `FRAUD` verdict on a `TRANSFER` sets `counterparty.confirmed_fraud = True` for subsequent transfers to that payee.
+- [x] `GET /health` returns `200` `{"status": "ok"}` in `< 1s`.
+- [x] `Night_Watch_Night_0.json` passes 100% of assertions (every status code, decision, reason_code, matched_rule, action, balance_after, fact value, and explanation).
+- [x] Out-of-order test: sending `seq=4` then `seq=3` within 100ms processes `seq=3` first and returns both accurately.
+- [x] Dropped event test: skipping `seq=3` waits ~1500ms, processes `seq=4`, and returns `409 STALE_SEQ` if `seq=3` arrives 4s later.
+- [x] Idempotency test: resending `seq=3` with identical payload returns exact original response even after `RULES_UPDATE`; resending with modified payload returns `409 PAYLOAD_MISMATCH`.
+- [x] Freeze + Money-in test: frozen account declines `TRANSFER` with `ACCOUNT_FROZEN`, accepts `SALARY_CREDIT`, and stays frozen afterward.
+- [x] Analyst verdict test: `FRAUD` verdict on a `TRANSFER` sets `counterparty.confirmed_fraud = True` for subsequent transfers to that payee.
 - [ ] Uptime monitor (UptimeRobot / Cron-Job) pinging `/health` every 5 minutes if hosted on Render Free Tier.
 - [ ] Form submitted before **10:00 PM BST** with: (1) Base HTTPS URL, (2) GitHub Repo URL, (3) Explanation Video URL.

@@ -11,6 +11,8 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from app.core.contracts import (  # noqa: E402
@@ -85,25 +87,25 @@ def test_enabled_rules_sorted_by_priority_then_id_ascending():
 def test_disabled_rule_contributes_no_required_facts():
     ruleset = _ruleset([
         _rule("R-1", 1, Decision.DECLINE, "D",
-              CompiledCondition.leaf("counterparty.is_confirmed_fraud", "eq", True),
+              CompiledCondition.leaf("counterparty.confirmed_fraud", "eq", True),
               enabled=False),
         _rule("R-2", 2, Decision.DECLINE, "D",
               CompiledCondition.leaf("account.balance", "lt", 100)),
     ])
     required = collect_required_facts(ruleset)
     assert required == frozenset({"account.balance"})
-    assert "counterparty.is_confirmed_fraud" not in required
+    assert "counterparty.confirmed_fraud" not in required
 
 
 def test_nested_condition_collects_all_facts():
     cond = CompiledCondition.any([
         CompiledCondition.all([
             CompiledCondition.leaf("txn.hour", "lt", 6),
-            CompiledCondition.leaf("f.txn_count_10m", "gte", 3),
+            CompiledCondition.leaf("f.out_count_10m", "gte", 3),
         ]),
         CompiledCondition.negate(CompiledCondition.leaf("txn.geo_is_home", "eq", True)),
     ])
-    assert cond.collect_facts() == {"txn.hour", "f.txn_count_10m", "txn.geo_is_home"}
+    assert cond.collect_facts() == {"txn.hour", "f.out_count_10m", "txn.geo_is_home"}
 
 
 # ---------------------------------------------------------------------------
@@ -151,22 +153,17 @@ def test_zero_valued_fact_is_present_with_value_zero():
     ctx = _ctx(history=[_history_item(1, NOW - timedelta(minutes=20))])
     ruleset = _ruleset([
         _rule("R-1", 1, Decision.DECLINE, "D",
-              CompiledCondition.leaf("f.txn_count_10m", "eq", 0)),
+              CompiledCondition.leaf("f.out_count_10m", "eq", 0)),
     ])
     facts = compute_facts(ctx, ruleset)
-    assert "f.txn_count_10m" in facts
-    assert facts["f.txn_count_10m"] == 0
+    assert "f.out_count_10m" in facts
+    assert facts["f.out_count_10m"] == 0
 
 
 def test_false_valued_fact_is_present_with_value_false():
-    ctx = _ctx(geo={"country": "BD"})
-    ctx = ExtractionContext(
-        event=ctx.event,
-        history=(),
-        balance=1000.0,
-        home_country="US",
-    )
-    # geo country BD, home country US -> geo_is_home is False, not missing.
+    # Rule Language §2: "Whether geo is exactly customer.home_geo. Money-out
+    # events that carry a geo; missing on the others."
+    ctx = _ctx(geo="Dhaka", customer={"id": "C1", "home_geo": "Rajshahi"})
     ruleset = _ruleset([
         _rule("R-1", 1, Decision.DECLINE, "D",
               CompiledCondition.leaf("txn.geo_is_home", "eq", False)),
@@ -174,6 +171,27 @@ def test_false_valued_fact_is_present_with_value_false():
     facts = compute_facts(ctx, ruleset)
     assert "txn.geo_is_home" in facts
     assert facts["txn.geo_is_home"] is False
+
+
+def test_geo_is_home_is_true_only_on_an_exact_match():
+    ctx = _ctx(geo="Rajshahi", customer={"id": "C1", "home_geo": "Rajshahi"})
+    ruleset = _ruleset([
+        _rule("R-1", 1, Decision.DECLINE, "D",
+              CompiledCondition.leaf("txn.geo_is_home", "eq", True)),
+    ])
+    facts = compute_facts(ctx, ruleset)
+    assert facts["txn.geo_is_home"] is True
+
+
+def test_geo_is_home_is_missing_without_a_geo():
+    # A money-out event with no geo: the fact is MISSING, not False.
+    ctx = _ctx(customer={"id": "C1", "home_geo": "Rajshahi"})
+    ruleset = _ruleset([
+        _rule("R-1", 1, Decision.DECLINE, "D",
+              CompiledCondition.leaf("txn.geo_is_home", "eq", False)),
+    ])
+    facts = compute_facts(ctx, ruleset)
+    assert "txn.geo_is_home" not in facts
 
 
 def test_event_facts_resolvable_but_excluded_from_response_facts():
@@ -225,16 +243,19 @@ def test_txn_hour_does_not_double_shift_dhaka_local_timestamps():
     assert facts["txn.hour"] == 21
 
 
-def test_txn_day_of_week_is_dhaka_local():
-    # 2027-03-15 is a Monday; 20:00 UTC on the 14th is 02:00 Monday Dhaka.
+def test_keyword_outside_the_table_is_never_computed():
+    # `txn.day_of_week` is NOT a Rule Language §2 keyword. Rule Language §1.6
+    # item 5: a rule that mentions something the table does not define reads a
+    # MISSING fact — the engine must never compute it itself.
     utc_ts = datetime(2027, 3, 14, 20, 0, 0, tzinfo=timezone.utc)
     ctx = _ctx(ts=utc_ts)
     ruleset = _ruleset([
         _rule("R-1", 1, Decision.DECLINE, "D",
               CompiledCondition.leaf("txn.day_of_week", "eq", 0)),
     ])
-    facts = compute_facts(ctx, ruleset)
-    assert facts["txn.day_of_week"] == 0
+    with pytest.raises(Exception) as excinfo:
+        compute_facts(ctx, ruleset)
+    assert "txn.day_of_week" in str(excinfo.value)
 
 
 def test_window_is_inclusive_on_both_ends():
@@ -284,10 +305,10 @@ def test_confirmed_fraud_payee_detected():
     ctx = _ctx(confirmed_fraud_payees=frozenset({"CP1"}))
     ruleset = _ruleset([
         _rule("R-1", 1, Decision.DECLINE, "D",
-              CompiledCondition.leaf("counterparty.is_confirmed_fraud", "eq", True)),
+              CompiledCondition.leaf("counterparty.confirmed_fraud", "eq", True)),
     ])
     facts = compute_facts(ctx, ruleset)
-    assert facts["counterparty.is_confirmed_fraud"] is True
+    assert facts["counterparty.confirmed_fraud"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -308,12 +329,29 @@ def test_missing_value_returns_false_for_all_ops_except_is_missing():
     assert apply_operator("is_missing", None, None) is True
 
 
-def test_neq_and_not_in_do_not_match_missing_or_mismatched_types():
+def test_neq_requires_a_type_match_but_not_in_is_membership():
+    """`neq` is typed equality; `not_in` is set membership.
+
+    Rule Language §1.4 defines `neq` as "the fact is **not equal to** the
+    value" with "the same JSON type as the fact" — a string fact is not
+    comparable with the number 5, so `neq` is False.
+
+    The same section defines `in`/`not_in` as "the fact equals one / none of
+    the elements" and adds: "In `in` and `not_in`, an element of a different
+    type never equals the fact." A string fact therefore matches none of
+    `[1, 2]`, which makes `not_in` True: it is genuinely "not one of these".
+    """
+    # `neq`: strict typing, a type mismatch is not "not equal".
     assert apply_operator("neq", None, 5) is False
-    assert apply_operator("not_in", None, [1, 2]) is False
     assert apply_operator("neq", "abc", 5) is False
-    assert apply_operator("not_in", "abc", [1, 2]) is False
     assert apply_operator("neq", 7, 5) is True
+    assert apply_operator("neq", "abc", "abd") is True
+
+    # `not_in`: membership semantics.
+    assert apply_operator("not_in", None, [1, 2]) is False  # missing fact
+    assert apply_operator("not_in", "abc", [1, 2]) is True  # no element matches
+    assert apply_operator("not_in", "abc", ["abc", "xyz"]) is False
+    assert apply_operator("not_in", "abc", []) is True  # empty list
 
 
 def test_is_missing_distinguishes_zero_from_absent():
@@ -490,7 +528,7 @@ def test_end_to_end_fraud_scenario():
             10,
             Decision.DECLINE,
             "CONFIRMED_FRAUD_PAYEE",
-            CompiledCondition.leaf("counterparty.is_confirmed_fraud", "eq", True),
+            CompiledCondition.leaf("counterparty.confirmed_fraud", "eq", True),
             stop=True,
             freeze=True,
         ),
@@ -499,7 +537,7 @@ def test_end_to_end_fraud_scenario():
             5,
             Decision.HOLD,
             "VELOCITY_SUSPICIOUS",
-            CompiledCondition.leaf("f.txn_count_1h", "gte", 5),
+            CompiledCondition.leaf("f.out_count_30m", "gte", 5),
         ),
     ])
     facts = compute_facts(ctx, ruleset)
@@ -512,8 +550,8 @@ def test_end_to_end_fraud_scenario():
     # just the winning rule's facts: the lower-priority rule R-VEL-01 ran
     # before the stop rule halted evaluation.
     assert result.evaluated_facts == {
-        "counterparty.is_confirmed_fraud": True,
-        "f.txn_count_1h": 0,
+        "counterparty.confirmed_fraud": True,
+        "f.out_count_30m": 0,
     }
     # The response payload excludes the `event.*` namespace entirely.
     assert not any(k.startswith("event.") for k in result.evaluated_facts)

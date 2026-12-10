@@ -721,7 +721,7 @@ async def test_a_confirmed_fraud_payee_is_visible_to_the_rule_engine(manager: Se
                 "R-FRAUD",
                 Decision.DECLINE,
                 "CONFIRMED_FRAUD_PAYEE",
-                CompiledCondition.leaf("counterparty.is_confirmed_fraud", "eq", True),
+                CompiledCondition.leaf("counterparty.confirmed_fraud", "eq", True),
                 stop=True,
                 freeze=True,
             )
@@ -739,7 +739,7 @@ async def test_a_confirmed_fraud_payee_is_visible_to_the_rule_engine(manager: Se
         assert body["decision"] == "DECLINE"
         assert body["reason_codes"] == ["CONFIRMED_FRAUD_PAYEE"]
         assert body["matched_rules"] == ["R-FRAUD"]
-        assert body["facts"]["counterparty.is_confirmed_fraud"] is True
+        assert body["facts"]["counterparty.confirmed_fraud"] is True
 
 
 async def test_analyst_legit_credits_an_internal_counterparty(manager: SessionManager) -> None:
