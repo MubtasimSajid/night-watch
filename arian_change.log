@@ -1,0 +1,64 @@
+# Night Watch — Arian's Change Log
+
+Running log of work done by Arian (Person 2 — Rule Compiler & Evaluator).
+
+Every session appends an entry. Newest entries go at the bottom under the
+current date. Format: `## YYYY-MM-DD — <short title>` followed by bullet
+points, then the commit(s) produced, if any.
+
+---
+
+## 2026-12-10 — Phase 1: keyword catalog, typed AST, operator evaluator
+
+Owner: Arian (Person 2 — Rule Compiler & Evaluator).
+Scope: Rule Engine 14 marks, Consequences/Taka 12 marks.
+
+### Added
+- `app/core/keywords.py` — single source of truth for the Night Watch Rule
+  Language §2 keyword table: 36 `event.<path>` fields, 8 built-in facts,
+  49 features (36 fixed + 13 parameterized `{N}` windows), 12 event types,
+  3 envelope event types, decisions and reason codes.
+- `app/core/ast_nodes.py` — typed mirror of the §1.1 grammar:
+  `FactCondition` / `AllCondition` / `AnyCondition` / `NotCondition`,
+  `OutcomeAction`, `CompiledRule`, 5-level nesting limit, dict round-trips.
+- `app/core/operators.py` — sole owner of the §1.4 semantics: `eq`, `neq`,
+  `gt`, `gte`, `lt`, `lte`, `in`, `not_in`, `contains_any`, `is_missing`.
+- `app/core/test_keywords.py`, `app/core/test_operators.py`,
+  `app/core/test_night_0.py`, `app/core/test_architecture.py` — new test modules.
+
+### Changed
+- `app/core/contracts.py` — keyword tables now sourced from `keywords.py` so
+  the two cannot drift; removed invented keywords (`account.frozen`,
+  `txn.day_of_week`, `counterparty.is_confirmed_fraud`, `f.txn_count_*`,
+  `device.*`, `session.*`, …).
+- `app/core/rule_engine.py` — delegates operator semantics to `operators.py`;
+  `evaluate_condition` now accepts both the legacy `CompiledCondition` union
+  and the new typed AST nodes.
+- `app/core/feature_extractor.py` — computes only the approved §2 fact and
+  feature set, with the §2 applicability rules (e.g. `counterparty.*` facts
+  are TRANSFERS-only).
+- `app/core/check_imports.py` — encodes the new layered import graph and
+  detects `from . import X` dependencies.
+
+### Fixed
+- Non-canonical window spellings such as `f.failed_logins_045m` were wrongly
+  expanding to the 45m window; both `keywords.py` and `feature_extractor.py`
+  now require the canonical digit spelling.
+- `contains_any` normalization order is NFC first, then lowercase — matching
+  the spec's semantics for decomposed input.
+
+### Verification
+- `py313/bin/python -m pytest app/core/ -q` → 264 passed.
+- `app/core/check_imports.py` → exit 0, "PASS import graph is acyclic".
+- Keyword catalog cross-checked programmatically against the §2 table in
+  `Night_Watch_Rule_Language.pdf`: no missing or extra keywords.
+
+### Commit
+- `637d8c6` — add rule language keyword catalog, typed AST and operator evaluator
+  (13 files, +4024 / −495)
+
+### Notes
+- The repo shell's default `python` is system Python 3.14.10, which has no
+  FastAPI. All work runs under the conda env `py313` (Python 3.13.18):
+  `source /usr/etc/profile.d/conda.sh && conda activate py313`.
+  `pytest`, `pytest-asyncio` and `httpx` were installed into that env.
