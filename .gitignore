@@ -35,3 +35,6 @@ coverage.xml
 *.swp
 Thumbs.db
 .DS_Store
+
+# --- Local agent tooling ---------------------------------------------------
+.puku-cli/

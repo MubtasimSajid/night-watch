@@ -2,44 +2,80 @@
 
 ## Shared Module Interfaces (Do Not Break These Signatures)
 
-### 1. `feature_extractor.py` → `rule_engine.py`
+> **Corrected in Phase 2 (Person 1).** The sketches below were written before
+> Person 2's modules landed. The **actual** signatures now in
+> `app/core/feature_extractor.py` and `app/core/rule_engine.py` are shown —
+> please code against these, not the original sketches.
+
+### 1. `feature_extractor.py` → `rule_engine.py` — **ACTUAL SIGNATURE**
 ```python
+# app/core/feature_extractor.py
 def compute_facts(
-    event: dict,
-    session_state: SessionState,
-    required_keywords: set[str]
+    context: ExtractionContext,
+    ruleset: CompiledRuleset,
+    required_facts: frozenset[str] | set[str] | None = None,
 ) -> dict[str, Any]:
     """
-    Returns a dict mapping every keyword in `required_keywords` to its computed
-    value (int, str, bool) or None if missing/inapplicable.
+    Returns a dict mapping every requested keyword to its computed value.
+    A fact that is missing / null / inapplicable is OMITTED from the dict
+    (the key is absent) — it is NOT set to None. A genuine 0 / False / ""
+    IS present with that value. `event.*` keywords are never returned.
     """
+
+def collect_required_facts(ruleset: CompiledRuleset) -> frozenset[str]:
+    """Every keyword referenced by ENABLED rules only."""
 ```
 
-### 2. `compiler.py` → `session_manager.py`
+### 2. `compiler.py` → `session_manager.py` — **SYNC *OR* ASYNC**
 ```python
-async def compile_ruleset(raw_ruleset: dict) -> CompiledRuleset:
+# app/core/compiler.py  (Person 2/3 — NOT MERGED YET)
+def compile_ruleset(raw_ruleset: dict) -> CompiledRuleset:
     """
     Compiles raw English rules into ASTs.
     Raises CompilationError if any rule cannot be parsed or maps to invalid AST.
     """
 ```
+> **Person 2/3 note:** the session manager supports **both** a synchronous and
+> an `async def` compiler — an awaitable result is awaited, a plain result is
+> used as-is. Whichever you land, no change to `session_manager` is needed.
+>
+> **Failure semantics (spec.md §2):** any exception the compiler raises becomes
+> `422 {"error": "COMPILATION_FAILED"}`.
+> * `SESSION_START` failure → the session is **kept** with an empty ruleset
+>   (uses `default`), and `seq = 1` is still consumed.
+> * `RULES_UPDATE` failure → the **previous ruleset stays active**.
 
-### 3. `rule_engine.py` → `session_manager.py`
+### 3. `rule_engine.py` → `session_manager.py` — **ACTUAL SIGNATURE**
 ```python
+# app/core/rule_engine.py
 def evaluate_ruleset(
-    compiled_ruleset: CompiledRuleset,
-    event: dict,
-    session_state: SessionState
-) -> RuleEvalResult:
+    ruleset: CompiledRuleset,
+    event: Mapping[str, Any],
+    facts: Mapping[str, Any],
+    context: ExtractionContext | None = None,
+) -> RuleEvaluationResult:
     """
-    Returns:
-      - decision: "APPROVE" | "HOLD" | "DECLINE"
-      - reason_codes: list[str]
-      - matched_rules: list[str]
+    Returns a RuleEvaluationResult:
+      - decision: Decision ("APPROVE" | "HOLD" | "DECLINE")
+      - reason_codes: tuple[str, ...]     (ordered, de-duplicated)
+      - matched_rules: tuple[str, ...]     (evaluation order)
       - freeze: bool
-      - facts: dict[str, Any]  # Only facts read by enabled rules
+      - evaluated_facts: Mapping[str, Any] # ONLY the facts read by enabled
+                                           # rules, in FIRST-CONSULTATION order
+      - explanation: str                   # see the note below
     """
 ```
+> **Two integration facts that matter (Person 1, Phase 2):**
+>
+> 1. **`evaluated_facts` is insertion-ordered**, and that order is the order the
+>    rules actually read the facts in. `compute_facts` returns **sorted** keys.
+>    The response `explanation` is built from `evaluated_facts`, not from
+>    `compute_facts`, so it matches the golden file's fact order.
+> 2. **`RuleEvaluationResult.explanation` does NOT reach the client.**
+>    Person 1 composes the response `explanation` in the golden format
+>    (`"{DECISION} by {rule} ({REASON}); facts: k=v, ..."`). Your `explanation`
+>    field remains available on the result object but is ignored for the
+>    HTTP response — see the golden-format contract below.
 
 ---
 
@@ -138,10 +174,11 @@ app = create_app()                  # the ASGI app: `uvicorn app.main:app`
 def create_app(manager: SessionManager | None = None) -> FastAPI
 ```
 
-**File:** `app/session_manager.py` — Person 1 stub, **Person 2 replaces the body**.
+**File:** `app/session_manager.py` — **Person 1's real engine (Phase 2)**.
 
 ```python
 class SessionManager:
+    def __init__(self, compiler: Callable[[Mapping[str, Any] | None], Any] | None = None) -> None
     def get_session(self, session_id: str) -> SessionState | None
     def is_started(self, session_id: str) -> bool
     def account_ids(self, session_id: str) -> frozenset[str]
@@ -153,12 +190,118 @@ session_manager = SessionManager()   # process-wide singleton
 
 > **Person 2 — integration note.** `app/main.py` calls
 > `await session_manager.process_event(raw_payload)` and serialises
-> `(status, body)` verbatim. Keep that signature and the API layer needs no
-> changes. The API layer already enforces steps 1-6 of spec.md §2 before
+> `(status, body)` verbatim. The signature is unchanged, so the API layer
+> needs no changes. The API layer enforces steps 1-6 of spec.md §2 before
 > `process_event` is reached, so `process_event` never sees a malformed
-> payload. Phase 1 returns the ACK body for every event; replace the body of
-> `process_event` with the 7-step pipeline (spec.md §4) plus the sequencing
-> engine (spec.md §3: `completed`, `stale_seqs`, `waiters`, `state_lock`).
+> payload. Phase 2 implements the 7-step pipeline (spec.md §4) and the
+> sequencing engine (spec.md §3) inside `process_event`.
+
+---
+
+### 5. `app/ledger.py` + `app/session_manager.py` (ADDED — Person 1, Phase 2)
+
+**File:** `app/ledger.py` — the money half of the pipeline (new module).
+
+```python
+DHAKA_TZ = timezone(timedelta(hours=6))
+def dhaka_hour(ts: datetime) -> int     # astimezone(DHAKA_TZ).hour — never "+6"
+
+@dataclass(slots=True)
+class AccountState:
+    account_id: str
+    customer_id: str | None = None
+    balance: int = 0        # INT (whole Taka) — spec.md §4
+    frozen: bool = False
+
+@dataclass(slots=True)
+class HoldRecord:
+    seq: int
+    account_id: str                  # the sender whose balance was reserved
+    amount: int
+    rail: str | None
+    counterparty_account_id: str | None
+    ts: datetime | None
+    closed: bool = False
+    verdict: str | None = None       # "FRAUD" | "LEGIT"
+
+@dataclass
+class Ledger:
+    accounts: dict[str, AccountState]
+    hold_capacity_per_hour: int = 3
+    open_holds: dict[int, HoldRecord]      # keyed by the holding event's seq
+    holds_used_per_hour: dict[int, int]     # keyed by the Dhaka hour 0..23
+    confirmed_fraud_payees: set[str]
+
+    def account(self, account_id: str) -> AccountState | None
+    def hold_for(self, seq: int) -> HoldRecord | None
+    def holds_used_in_hour(self, bucket: int) -> int
+    def credit_money_in(self, account, amount) -> int          # Step 1
+    def is_frozen(self, account) -> bool                        # Step 2
+    def has_funds(self, account, amount) -> bool                # Step 3
+    def reserve_hold_slot(self, ts) -> tuple[bool, int]         # Step 5
+    def apply_freeze(self, account) -> list[dict]               # Step 6
+    def commit(self, *, event, account, decision, amount, seq, ts) -> int  # Step 7
+    def mark_fraud_payee(self, counterparty_account_id) -> None
+    def resolve_hold(self, hold, verdict) -> None
+```
+
+**File:** `app/session_manager.py` — the sequencing engine and Step 4.
+
+```python
+@dataclass(frozen=True, slots=True)
+class CachedResponse:
+    seq: int
+    payload_hash: str
+    status_code: int
+    body: Mapping[str, Any]      # deep-copied on write AND on read
+
+@dataclass
+class SessionState:
+    session_id: str
+    accounts: dict[str, AccountState]
+    ledger: Ledger
+    history: list[SessionHistoryItem]     # ASCENDING seq, committed only
+    ruleset: CompiledRuleset              # Person 2's compiled type
+    next_expected_seq: int = 1
+    completed: dict[int, CachedResponse]
+    stale_seqs: set[int]
+    waiters: dict[int, asyncio.Event]
+    hold_capacity_per_hour: int = 3
+    gap_timeout_ms: int = 1500
+    night_start: datetime | None
+    night_end: datetime | None
+
+    @property
+    def account_ids(self) -> frozenset[str]
+    @property
+    def confirmed_fraud_payees(self) -> frozenset[str]
+    @property
+    def holds_used_in_hour(self) -> dict[int, int]
+    def state_lock(self) -> asyncio.Lock
+
+def canonical_payload_hash(payload: Mapping[str, Any]) -> str   # sha256 of canonical JSON
+def format_explanation(decision, matched_rules, reason_codes, facts) -> str
+def parse_timestamp(value: Any) -> datetime
+
+PAYLOAD_MISMATCH = "PAYLOAD_MISMATCH"
+STALE_SEQ = "STALE_SEQ"
+COMPILATION_FAILED = "COMPILATION_FAILED"
+```
+
+**Contracts Person 2 & 3 must know about**
+
+| Contract | Rule |
+|---|---|
+| **History type** | `session.history` is `list[SessionHistoryItem]` — Person 2's type — in **ascending `seq` order**. Gaps are allowed (a skipped seq leaves a hole). Every committed event is appended, **including** events that declined at steps 2-3 (the attempt happened). |
+| **`facts` omission** | The `facts` key is present **only** for events that reached **step 4**. Money-in, `ACCOUNT_FROZEN` and `INSUFFICIENT_FUNDS` bodies **omit** it entirely. |
+| **Explanation** | Built by Person 1 from `RuleEvaluationResult.evaluated_facts`, in the golden format: `"{DECISION} by {controlling_rule} ({REASON}); facts: k=v, ..."`. Booleans render lowercase (`true`/`false`). The controlling rule is the **last** matched rule (the `stop: true` one when one matched). |
+| **`SESSION_START` seq** | A `SESSION_START` for a not-yet-started session must carry `seq == 1`; anything else is `400 INVALID_FIELD` (an extension to spec.md §2 step 3). A `SESSION_START` at `seq == 1` for an already-started session goes through the normal idempotency path. |
+| **Idempotency hash** | The **raw** payload is hashed (sorted keys, no whitespace). A retry differing only in schema-ignored extra fields therefore counts as a different payload → `409 PAYLOAD_MISMATCH`. |
+| **Error precedence** | `completed` is checked **before** `stale_seqs`. A `seq` that was completed with a *different* payload returns `PAYLOAD_MISMATCH`, not `STALE_SEQ`. |
+| **Lock affinity** | A session's `asyncio.Lock` belongs to the event loop that created it. Create a **fresh `SessionManager` per event loop** (every test gets its own loop under `pytest.ini`). Cross-loop use raises a clear `RuntimeError` instead of failing obscurely. |
+| **Test client** | Use `httpx.AsyncClient` + `httpx.ASGITransport` for concurrency tests. `fastapi.testclient.TestClient` runs the app on a **separate** loop, which breaks the session lock. |
+| **Compiler injection** | `SessionManager(compiler=...)` accepts a custom compiler. `app/core/compiler.py` is imported if present; otherwise a local stub produces a rule-less ruleset that still honours the ruleset's `default` decision. |
+| **422 semantics** | `COMPILATION_FAILED` **consumes** the `seq` and is cached in `completed`, so a duplicate retry gets the identical `422`. A `422` does **not** append to the history. |
 
 ---
 
@@ -219,6 +362,121 @@ session_manager = SessionManager()   # process-wide singleton
 - [x] Every golden **non-money** event returns exactly the golden ACK body.
 - [x] All six HTTP 400 codes tested with exact status codes and exact JSON bodies.
 - [x] Full suite green: `113 passed` (`pytest` from the repo root, `.venv` active).
+
+---
+
+## Person 1 — Phase 2 Deliverables (Infra, Networking & Ledger)
+
+### Session Manager & Sequencing Engine (`app/session_manager.py`)
+- [x] Per-session isolation: `sessions: dict[str, SessionState]`, one `SessionState` per
+      `session_id` (spec.md §1). No module-level mutable state is shared between sessions.
+- [x] A global **creation lock** guards session creation; a per-session `state_lock`
+      guards all state mutation (ledger, history, active ruleset, `completed`,
+      `next_expected_seq`).
+- [x] **`state_lock` is never held while waiting** for an out-of-order `seq` — the lock is
+      released before every `await` that waits for a missing sequence.
+- [x] Locks are created **lazily inside the running event loop** and are loop-affine:
+      a cross-loop reuse raises a clear `RuntimeError` instead of failing obscurely.
+- [x] `SESSION_START` (seq == 1) initialises the accounts (opening balances), `gap_timeout_ms`
+      (1500 ms), `hold_capacity_per_hour`, `night_start`, `night_end`, and compiles the
+      ruleset. On a compilation failure it returns `422 COMPILATION_FAILED` while **still**
+      consuming `seq = 1` **and** still initialising the session accounts.
+- [x] `next_expected_seq`, `completed: dict[int, CachedResponse]`, `stale_seqs: set[int]`
+      and `waiters: dict[int, asyncio.Event]` are tracked per session (spec.md §3).
+- [x] Idempotency: a deterministic canonical-JSON SHA-256 hash of the payload is cached
+      with the response. An identical retry returns the **exact** cached `(status, body)`,
+      even if the ruleset or balances changed since. A different payload → `409 PAYLOAD_MISMATCH`.
+- [x] Staleness: `seq in stale_seqs` or `seq < next_expected_seq` → `409 STALE_SEQ`.
+- [x] Out-of-order buffering: `seq > next_expected_seq` waits on an `asyncio.Event` for up
+      to `gap_timeout_ms / 1000.0` (1.5 s). On expiry, `next_expected_seq` advances past
+      the missing gap(s), every skipped seq is recorded in `stale_seqs`, the waiting events
+      are woken, and the event proceeds.
+- [x] The gap deadline is computed **once** per request, so a request never waits longer
+      than `gap_timeout_ms` in total.
+- [x] The execution phase **re-checks** `completed` / `stale_seqs` / `next_expected_seq`
+      under the lock, so two concurrent requests for the same `seq` execute exactly once.
+- [x] Validation order: `400` errors never consume a `seq` and never mutate state;
+      `422 COMPILATION_FAILED` **does** consume the `seq` and is cached for duplicate retries.
+
+### Ledger & Bank Mechanics (`app/ledger.py`)
+- [x] Per-account `balance: int` and `frozen: bool`.
+- [x] `open_holds: dict[int, HoldRecord]` (keyed by seq), `holds_used_per_hour: dict[int, int]`
+      (keyed by the Dhaka UTC+6 clock hour) and `confirmed_fraud_payees: set[str]`.
+- [x] The exact **7-step money pipeline** (spec.md §4): money-in → freeze check → funds
+      check → rule engine → hold capacity → freeze action → ledger & history commit.
+- [x] Money-in (`SALARY_CREDIT`, `REMITTANCE_IN`) credits the balance **immediately, even
+      when the account is frozen**, and returns `APPROVE` / `["NONE"]` with no `facts`.
+- [x] A frozen account declines money-out with `["ACCOUNT_FROZEN"]`.
+- [x] An under-funded account declines with `["INSUFFICIENT_FUNDS"]`.
+- [x] Hold-capacity exhaustion downgrades `HOLD` → `APPROVE` with
+      `["HOLD_CAPACITY_EXCEEDED"]` while **keeping `matched_rules` unchanged**.
+- [x] A `DECLINE` whose matched rule had `freeze=True` sets `account.frozen` and returns
+      `actions = [{"type": "FREEZE", "account_id": ...}]`.
+- [x] `APPROVE` debits the sender and credits the counterparty for an `INTERNAL` transfer;
+      `HOLD` reserves the amount and opens a hold; `DECLINE` changes nothing.
+- [x] `RULES_UPDATE` compiles and swaps the ruleset; on failure it returns `422` and
+      **keeps the previous ruleset active**.
+- [x] `ANALYST_VERDICT`: a `FRAUD` verdict on a referenced `TRANSFER` marks the payee as
+      confirmed fraud **regardless** of the original decision (approved, held or declined),
+      and refunds an open hold. A `LEGIT` verdict keeps the sender debited and credits the
+      counterparty on the `INTERNAL` rail.
+- [x] Every committed event is appended to `session.history` in ascending `seq` order.
+
+### Application Wiring (`app/main.py`)
+- [x] `POST /decide` is wired to `session_manager.process_event(...)`; the `409` and `422`
+      statuses flow straight through to the client.
+- [x] A `SESSION_START` for a not-yet-started session must carry `seq == 1`; anything else
+      is `400 INVALID_FIELD` (an extension to spec.md §2 step 3, so the request cannot burn
+      the whole gap timeout or create a phantom stale seq).
+
+### Verification (`tests/test_phase2_ledger_ooo.py`)
+- [x] Out-of-order reordering: `seq=4` arriving before `seq=3` processes 3 before 4, and
+      the committed history stays ascending.
+- [x] Gap timeout: a dropped `seq` is skipped after ~1500 ms; a late copy returns
+      `409 STALE_SEQ`; `config.gap_timeout_ms` is honoured.
+- [x] Idempotency: an identical retry returns the byte-identical cached body (including
+      after a `RULES_UPDATE`); an altered payload returns `409 PAYLOAD_MISMATCH`; a `400`
+      does not consume the seq; a `422` consumes the seq and caches the `422`.
+- [x] Concurrency: a burst of 30 parallel money-outs never drives the balance negative and
+      never double-debits; 10 concurrent duplicates of one `seq` execute once; a shuffled
+      burst of 20 sequences commits in ascending order.
+- [x] `HOLD` capacity exhaustion → `HOLD_CAPACITY_EXCEEDED`; the bucket is keyed by the
+      Dhaka hour; a `HOLD` reserves the balance and opens a hold record.
+- [x] `ANALYST_VERDICT`: `FRAUD` refunds the hold and flags the payee; `LEGIT` credits an
+      `INTERNAL` counterparty and credits nobody on an external rail.
+- [x] Permanent `FREEZE`: a frozen account declines money-out, still accepts `SALARY_CREDIT`
+      and `REMITTANCE_IN`, and stays frozen afterwards.
+- [x] Response shapes: `facts` is omitted for events that short-circuit before step 4; the
+      ACK body is exactly the golden 4-key shape; `balance_after == 0` is not omitted.
+- [x] The 7 golden `Night_Watch_Night_0.json` deliveries still return their golden bodies.
+- [x] Full suite green: `156 passed` (113 Phase 1 + 43 Phase 2).
+
+---
+
+## ⚠️ OPEN DEPENDENCIES ON PERSON 2 / PERSON 3 (blocking the golden 100% assertion)
+
+These are **not** Person 1's to fix. They are recorded here so they are not lost.
+
+- [ ] **Person 2 — three golden fact keywords do not exist yet.**
+      `Night_Watch_Night_0.json` (seq=6) expects the facts
+      `f.mins_since_sim_swap`, `f.out_count_10m` and `f.failed_logins_45m`.
+      None of the three is in the `app/core/contracts.py` keyword table, and
+      `compute_facts` **silently returns `{}`** for an unknown `f.*` keyword
+      (verified) — so a rule reading any of them never matches, and the golden
+      `HOLD` for `seq=6` can never be produced. Closest existing keywords:
+      `f.txn_count_10m` (money-out count in 10 min), `f.sim_swap_24h`, and
+      `f.failed_auth_count_15m` / `_1h` — but the last counts **`PASSWORD_RESET`**,
+      not **failed `LOGIN`s**, which is what the golden needs.
+- [ ] **Person 3 — `app/core/compiler.py` is not merged.** Until it lands, the
+      session manager uses a local stub: no English rule is evaluated and every money
+      event takes the ruleset's `default` path. The stub honours the default
+      decision and reason, so a `RULES_UPDATE` still changes the fallback behaviour.
+      No change to `session_manager` is needed when the real compiler arrives.
+- [ ] **Person 2 — `account.frozen` fact.** `feature_extractor` reads
+      `event["account"]["frozen"]`, but money events never carry an `account` block,
+      so the fact is always missing. The authoritative value lives in the
+      **ledger** (`AccountState.frozen`). If a rule needs it, the extraction
+      context needs a way to expose it.
 
 ---
 
