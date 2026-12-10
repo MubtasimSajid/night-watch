@@ -1,3 +1,37 @@
 Night_Watch_Night_0.json
 Night_Watch_Problem_Statement.pdf
 Night_Watch_Rule_Language.pdf
+
+# --- Python virtual environments ----------------------------------------
+.venv/
+venv/
+env/
+
+# --- Python bytecode / build artifacts ------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# --- Test / tooling caches ------------------------------------------------
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# --- Local environment / editor -------------------------------------------
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+.DS_Store
