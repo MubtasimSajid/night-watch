@@ -521,7 +521,19 @@ class SessionManager:
                     return 409, {"error": STALE_SEQ}
 
                 if seq == session.next_expected_seq:
-                    break
+                    # -- Phase C: execute under state_lock (no race window) --
+                    status, body = await self._execute(session, event, payload_hash)
+
+                    session.completed[seq] = CachedResponse(
+                        seq=seq,
+                        payload_hash=payload_hash,
+                        status_code=status,
+                        body=copy.deepcopy(body),
+                    )
+                    session.next_expected_seq = seq + 1
+                    self._wake(session, session.next_expected_seq)
+                    self._prune_waiters(session)
+                    return status, body
 
                 # Ahead of the expected sequence: register a waiter and
                 # release the lock before waiting.
@@ -551,80 +563,6 @@ class SessionManager:
             # Woken up: loop round and re-evaluate every condition. An
             # `asyncio.Event` is level-triggered, so being woken does not
             # mean it is our turn.
-
-        # -- Phase C: execute ----------------------------------------------
-        async with session.state_lock():
-            # MANDATORY re-check. Two concurrent requests for the same seq
-            # can both pass the gate above before either executes; this is
-            # what serialises them into a single execution.
-            cached = session.completed.get(seq)
-            if cached is not None:
-                if cached.payload_hash == payload_hash:
-                    return cached.status_code, copy.deepcopy(dict(cached.body))
-                return 409, {"error": PAYLOAD_MISMATCH}
-
-            if seq in session.stale_seqs or seq < session.next_expected_seq:
-                return 409, {"error": STALE_SEQ}
-
-            if seq != session.next_expected_seq:
-                # The gap moved under us (another waiter skipped it). Go back
-                # round the gate.
-                return await self._process_after_gate_move(session, event, payload_hash, deadline)
-
-            status, body = await self._execute(session, event, payload_hash)
-
-            session.completed[seq] = CachedResponse(
-                seq=seq,
-                payload_hash=payload_hash,
-                status_code=status,
-                body=copy.deepcopy(body),
-            )
-            session.next_expected_seq = seq + 1
-            self._wake(session, session.next_expected_seq)
-            self._prune_waiters(session)
-            return status, body
-
-    async def _process_after_gate_move(
-        self,
-        session: SessionState,
-        event: dict[str, Any],
-        payload_hash: str,
-        deadline: float,
-    ) -> tuple[int, dict[str, Any]]:
-        """Re-enter the gate when the expected sequence moved underneath us.
-
-        The gap was skipped by another waiter between the gate check and the
-        execution check, so this event's ``seq`` is now behind
-        ``next_expected_seq`` and must be rejected as stale.
-        """
-        seq = event["seq"]
-        if seq in session.completed:
-            cached = session.completed[seq]
-            if cached.payload_hash == payload_hash:
-                return cached.status_code, copy.deepcopy(dict(cached.body))
-            return 409, {"error": PAYLOAD_MISMATCH}
-        if seq in session.stale_seqs or seq < session.next_expected_seq:
-            return 409, {"error": STALE_SEQ}
-        # Should be unreachable: the sequence moved forward but our seq is
-        # still ahead of it, so it is simply not our turn yet.
-        remaining = deadline - time.monotonic()
-        if remaining < 0:
-            remaining = 0.0
-        waiter = session.waiters.setdefault(seq, asyncio.Event())
-        try:
-            await asyncio.wait_for(waiter.wait(), timeout=remaining)
-        except TimeoutError:
-            async with session.state_lock():
-                if seq in session.completed:
-                    cached = session.completed[seq]
-                    if cached.payload_hash == payload_hash:
-                        return cached.status_code, copy.deepcopy(dict(cached.body))
-                    return 409, {"error": PAYLOAD_MISMATCH}
-                if seq in session.stale_seqs or seq < session.next_expected_seq:
-                    return 409, {"error": STALE_SEQ}
-                self._skip_gap(session, seq)
-            return await self._process_after_gate_move(session, event, payload_hash, deadline)
-        return await self._process_after_gate_move(session, event, payload_hash, deadline)
 
     # -- gate helpers -----------------------------------------------------
 

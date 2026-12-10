@@ -453,6 +453,29 @@ COMPILATION_FAILED = "COMPILATION_FAILED"
 
 ---
 
+## Person 1 — Phase 3 Deliverables (Full Pipeline Integration)
+
+- [x] `app/session_manager.py` wired directly to `app/core/feature_extractor.py` (`compute_facts`) and `app/core/rule_engine.py` (`evaluate_ruleset`), with an import-if-present hook for `app/core/compiler.py` (`compile_ruleset`, supporting both sync and async) and a clean default-only stub fallback until Person 2's compiler branch merges.
+- [x] Complete 7-step money event pipeline verified end-to-end:
+  1. Money-in (`SALARY_CREDIT`, `REMITTANCE_IN`) immediate credit + `APPROVE` (even when frozen), omitting `facts`.
+  2. Frozen check (`ACCOUNT_FROZEN`), omitting `facts`.
+  3. Funds check (`INSUFFICIENT_FUNDS`), omitting `facts`.
+  4. Feature extraction (`required_facts` only from `enabled == True` rules, excluding `event.*` from response `facts`) + AST rule evaluation.
+  5. Hold capacity enforcement (`hold_capacity_per_hour` per Dhaka UTC+6 hour → `HOLD_CAPACITY_EXCEEDED` downgrade to `APPROVE` preserving `matched_rules`).
+  6. Permanent account `FREEZE` persistence when final decision is `DECLINE` and any matched `DECLINE` rule has `freeze: true`.
+  7. Ledger commit (`APPROVE` debit + `INTERNAL` credit; `HOLD` reservation; `ANALYST_VERDICT` `FRAUD` release + `confirmed_fraud` flag / `LEGIT` capture + `INTERNAL` credit), `balance_after`, and golden-format `explanation`.
+- [x] Out-of-order buffering (`gap_timeout_ms` = 1500 ms), `409 STALE_SEQ`, `409 PAYLOAD_MISMATCH`, idempotent replay, and unified lock-free-wait sequencing loop (eliminated gate-move re-entry lock race; `state_lock` is never held during `asyncio.wait_for`).
+
+---
+
+## Person 1 — Phase 4 Deliverables (Production Hardening & Deployment)
+
+- [x] `Dockerfile`, `Procfile`, `render.yaml`, and `app/main.py` all enforce `--workers 1` (with `${PORT:-8000}` binding in `Dockerfile` and `Procfile` for Render / cloud deployment) so in-memory session state is never split across processes.
+- [x] `GET /health` responds immediately with HTTP `200 {"status": "ok"}`; `POST /decide` handles malformed JSON (`400 MALFORMED_JSON`), schema errors, and concurrent bursts cleanly without unhandled 500 tracebacks.
+- [x] Checklists (`team_coordination_integration_checklist.md`) and `rap_change.log` updated; full `pytest` suite passes locally before push and PR merge.
+
+---
+
 ## ⚠️ OPEN DEPENDENCIES ON PERSON 2 / PERSON 3 (blocking the golden 100% assertion)
 
 These are **not** Person 1's to fix. They are recorded here so they are not lost.

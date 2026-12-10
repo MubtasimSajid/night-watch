@@ -448,7 +448,39 @@ items. These BLOCK the golden 100% assertion but are NOT Person 1's scope.
 
 
 ================================================================================
- 7. DEPLOYMENT REMINDER
+ 7. PHASE 3 & PHASE 4 — INTEGRATION HARDENING & DEPLOYMENT
+================================================================================
+
+PHASE 3 — Full Pipeline Integration
+-----------------------------------
+  - Verified `app/session_manager.py` wires `app/core/feature_extractor.py`
+    (`compute_facts`) and `app/core/rule_engine.py` (`evaluate_ruleset`)
+    directly, while preserving the import-if-present hook for
+    `app/core/compiler.py` (`compile_ruleset`, sync or async) with a clean
+    default-only stub fallback until Person 2's branch merges.
+  - Verified all 7 steps of the money-event pipeline (spec.md §4), analyst
+    verdicts (spec.md §5), OOO buffering (`gap_timeout_ms` = 1500 ms),
+    `409 STALE_SEQ`, `409 PAYLOAD_MISMATCH`, and idempotent replay.
+  - Hardened `SessionManager.process_event()` by unifying the gate check and
+    execution under a single `state_lock` acquisition when
+    `seq == next_expected_seq`, removing `_process_after_gate_move` and
+    eliminating any risk of re-acquiring `state_lock` while already held.
+
+PHASE 4 — Production Hardening, Deployment Config & Checklists
+--------------------------------------------------------------
+  - Updated `Dockerfile` CMD to bind `--port ${PORT:-8000} --workers 1` so
+    Render's injected `$PORT` works out of the box while strictly enforcing
+    single-worker in-memory session state (matching `Procfile`, `render.yaml`,
+    and `app/main.py`).
+  - Verified `GET /health` -> `200 {"status": "ok"}` and `POST /decide`
+    cleanly handles `400 MALFORMED_JSON` and concurrent bursts with zero
+    unhandled 500s.
+  - Updated `team_coordination_integration_checklist.md` (Phases 3 & 4 marked
+    `[x]`) and verified full `pytest` suite + live Uvicorn HTTP smoke test.
+
+
+================================================================================
+ 8. DEPLOYMENT REMINDER
 ================================================================================
 
   uvicorn app.main:app --workers 1
