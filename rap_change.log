@@ -1,0 +1,495 @@
+================================================================================
+ NIGHT WATCH — RAP CHANGE LOG
+ Person 1: Infrastructure, Networking & Ledger
+ Mission 01 — RUET CSE Fest 2K27 Byte City AI Hackathon
+ Branch: Infra-Networking-Ledger
+================================================================================
+
+This log covers ALL work delivered by Person 1 (Infra, Networking & Ledger)
+across PHASE 1 (wire contracts, validation, HTTP layer) and PHASE 2 (session
+manager, out-of-order sequencing engine, ledger / bank mechanics).
+
+Scope of Person 1:
+  - The wire contract (schemas, error taxonomy, HTTP status codes).
+  - The FastAPI application and its deployment shape.
+  - Per-session state, sequencing, idempotency and concurrency.
+  - The money: balances, freezes, holds, analyst verdicts, history.
+
+Out of scope (owned by teammates, consumed unchanged):
+  - app/core/contracts.py        — Person 2 (feature extractor contracts)
+  - app/core/feature_extractor.py— Person 2 (compute_facts)
+  - app/core/rule_engine.py      — Person 2/3 (evaluate_ruleset)
+  - app/core/compiler.py         — Person 2/3 (compile_ruleset) — NOT MERGED YET
+
+
+================================================================================
+ 1. FILES ADDED / MODIFIED
+================================================================================
+
+ADDED
+-----
+  app/ledger.py                        (NEW, ~320 lines)
+      Owns the "money" half of the decision pipeline.
+      AccountState, HoldRecord, Ledger, LedgerError, dhaka_hour(),
+      DHAKA_TZ, DEFAULT_HOLD_CAPACITY_PER_HOUR.
+
+  tests/test_phase2_ledger_ooo.py      (NEW, 43 tests)
+      Phase 2 suite: out-of-order sequencing, gap timeout, idempotency,
+      concurrency, hold capacity, analyst verdicts, freeze, response shape,
+      explanation format, canonical hashing, golden regression.
+
+  rap_change.log                       (NEW — this file)
+
+MODIFIED
+--------
+  app/session_manager.py               (REPLACED — Phase 1 stub -> Phase 2 engine)
+      Added: canonical_payload_hash(), CachedResponse, SessionState,
+             SessionManager.process_event() (3-phase sequencing engine),
+             the compiler hook, the 7-step pipeline orchestration, the
+             response assembler and the explanation builder.
+      Preserved (public API unchanged): SessionManager(), .is_started(),
+             .account_ids(), .reset(), async .process_event() -> (int, dict),
+             and the module-level `session_manager` singleton.
+
+  app/main.py                          (MODIFIED — one guard added)
+      A SESSION_START whose seq != 1 for a not-yet-started session is now
+      rejected with 400 INVALID_FIELD instead of burning the 1.5 s gap
+      timeout and creating a phantom stale seq 1.
+
+  team_coordination_integration_checklist.md   (MODIFIED)
+      Phase 2 deliverables marked [x]; the shared-interface section
+      corrected; a new "Contracts Person 2 & 3 must know about" table added;
+      an explicit OPEN DEPENDENCIES section added (see section 6).
+
+UNCHANGED (consumed, never modified)
+------------------------------------
+  app/models.py, app/validators.py, app/core/*, spec.md,
+  Night_Watch_Night_0.json, requirements.txt, pytest.ini,
+  Dockerfile, Procfile, render.yaml
+
+
+================================================================================
+ 2. PHASE 1 — WHAT WAS DELIVERED
+================================================================================
+
+2.1 app/models.py — strict wire schemas
+----------------------------------------
+  Pydantic v2 models with ConfigDict(extra="ignore", strict=True) for:
+    SessionConfig, AccountConfig, RuleConfig, ConditionConfig,
+    SessionStartEvent, MoneyEvent, RulesUpdateEvent, AnalystVerdictEvent,
+    DecisionResponse and the union Event.
+  `extra="ignore"` lets a superset payload through; `strict=True` stops
+  silent type coercion (e.g. "1" is not 1).
+
+2.2 app/validators.py — the spec.md §2 validation pipeline
+-----------------------------------------------------------
+  Seven ordered steps producing the EXACT spec error codes, never FastAPI's
+  default 422 envelope:
+    1 MALFORMED_JSON   2 MISSING_FIELD   3 INVALID_FIELD
+    4 UNKNOWN_TYPE     5 UNKNOWN_SESSION  6 UNKNOWN_ACCOUNT
+  Every failure returns HTTP 400 with the body {"error": "<CODE>"}.
+
+2.3 app/main.py — the HTTP layer
+--------------------------------
+  GET  /health  -> 200 {"status": "ok"}
+  POST /decide  -> 200 decision body | 400 {"error": "<CODE>"}
+                        | 409 PAYLOAD_MISMATCH | 409 STALE_SEQ
+                        | 422 COMPILATION_FAILED
+  /decide reads the RAW JSON body (not a typed FastAPI body model) precisely
+  so the validation pipeline owns the error contract.
+
+2.4 Deployment shape
+---------------------
+  The service MUST run with a single worker:
+      uvicorn app.main:app --workers 1
+  All session state is in-memory; multiple workers would fork divergent
+  state. Documented in the module docstring and the Procfile/render.yaml.
+
+
+================================================================================
+ 3. PHASE 2 — ARCHITECTURAL DECISIONS
+================================================================================
+
+3.1 Session isolation and the ledger boundary
+-----------------------------------------------
+  One SessionState per session_id holds one Ledger. Nothing mutable is
+  module-level except the registry itself, so session isolation (spec.md §1)
+  holds by construction. The ledger owns balances, freezes, holds and hour
+  buckets; it NEVER decides. The rule engine lives in the session manager
+  because it needs the session's history and active ruleset.
+
+  Step-to-owner split:
+      1 money-in   -> Ledger.credit_money_in
+      2 frozen     -> Ledger.is_frozen
+      3 funds      -> Ledger.has_funds
+      4 rule eng.  -> session_manager (needs history + ruleset)
+      5 hold cap.  -> Ledger.reserve_hold_slot
+      6 freeze     -> Ledger.apply_freeze
+      7 commit     -> Ledger.commit (balances) + session (history)
+
+3.2 Balances are int in the ledger, float at the boundary
+----------------------------------------------------------
+  The wire contract (spec.md §4) speaks in whole Taka, so AccountState.balance
+  is an int. Person 2's ExtractionContext demands a float and rejects a
+  negative balance, so the conversion happens in exactly one place — the
+  ExtractionContext construction — and never in stored state.
+
+3.3 Loop-affine, lazily-created locks (CRITICAL)
+-------------------------------------------------
+  A contended asyncio.Lock is bound to the event loop it was first used in.
+  Reusing one on a different loop raises
+      RuntimeError: <Lock> is bound to a different event loop
+  Because the module-level `session_manager` singleton is constructed at
+  IMPORT time, every lock (per-session `state_lock` and the global creation
+  lock) is created LAZILY inside the running loop and records its loop id.
+  A cross-loop use raises an explicit, actionable RuntimeError instead of
+  failing mysteriously.
+
+  Practical consequence for tests: fastapi.testclient.TestClient drives the
+  ASGI app on a DIFFERENT event loop than the test. All Phase 2 tests use
+  httpx.AsyncClient + httpx.ASGITransport, which shares the test's loop, and
+  each test builds a FRESH SessionManager.
+
+3.4 The state lock is NEVER held while waiting
+------------------------------------------------
+  The gap wait happens OUTSIDE the lock. The algorithm has three phases:
+
+    Phase A  SESSION_START -> create the session under the creation lock.
+    Phase B  The gate loop (under the lock, released before any await):
+               B1 seq in completed -> hash match: return the cached response
+                                     -> else 409 PAYLOAD_MISMATCH
+               B2 seq in stale_seqs or seq < next_expected_seq -> 409 STALE_SEQ
+               B3 seq == next_expected_seq -> break to Phase C
+               B4 seq >  next_expected_seq -> register waiter, wait OUTSIDE
+    Phase C  The execution phase (under the lock): RE-RUN B1/B2/B3, execute,
+             cache the response, advance next_expected_seq, wake waiters.
+
+  The Phase C re-check is non-negotiable: two concurrent requests for the
+  SAME seq can both pass the gate before either executes. Re-checking under
+  the lock is what serialises them into a single execution — the second
+  finds the cached entry and returns it (same hash) or PAYLOAD_MISMATCH.
+
+  The gap deadline is computed ONCE, before the loop, so a request can never
+  wait longer than gap_timeout_ms in total, no matter how often it is woken.
+
+3.5 The gap timeout re-checks before concluding "stale"
+-------------------------------------------------------
+  asyncio.wait_for raises TimeoutError (it does not return False). On
+  timeout the code re-acquires the lock and RE-CHECKS completed /
+  next_expected_seq / stale_seqs. A seq that was supplied in the race window
+  is therefore processed rather than wrongly rejected. Only then is the gap
+  skipped: every skipped seq is recorded in stale_seqs, next_expected_seq
+  advances past them, and the waiter events are set() (not popped — an
+  asyncio.Event is level-triggered, so every waiter wakes and re-checks).
+
+3.6 Idempotency hashing
+-----------------------
+  canonical_payload_hash(payload) = SHA-256 over
+      json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                 ensure_ascii=False, allow_nan=False)
+  The RAW payload is hashed, not the validated model, so the hash is
+  type-faithful: 1, 1.0 and true hash differently. A retry that differs
+  only in fields the schema ignores is therefore a PAYLOAD_MISMATCH — the
+  literal reading of spec.md §2 ("canonical JSON payload differs"). This is
+  deliberate and documented.
+
+3.7 Compiler hook — import-if-present with a stub fallback
+----------------------------------------------------------
+  app/core/compiler.py is resolved at import time (try/except ImportError).
+  When it is absent a local stub compiles the ruleset to an empty, default-
+  only CompiledRuleset that still honours raw["default"]["decision"]/
+  ["reason"], so a RULES_UPDATE can change the default path. The call site
+  supports BOTH sync and async compilers (inspect.isawaitable), because the
+  checklist declares `async def compile_ruleset` while every other Person 2
+  module is synchronous.
+
+  Failure semantics (spec.md §2):
+    SESSION_START -> 422 COMPILATION_FAILED, but seq 1 IS consumed and the
+                     accounts ARE seeded; the session is kept with the stub
+                     ruleset active.
+    RULES_UPDATE  -> 422 COMPILATION_FAILED, the previous ruleset STAYS
+                     active; the seq IS consumed and the 422 IS cached.
+
+  The only exception type caught is CompilationFailedError (Person 1's own
+  wrapper); a genuine programming bug therefore can never masquerade as a
+  compilation failure.
+
+3.8 The 7-step money pipeline (spec.md §4)
+-------------------------------------------
+  1 money-in   Credit immediately, EVEN IF THE ACCOUNT IS FROZEN. A frozen
+               account cannot spend but can still receive salary/remittance.
+               -> APPROVE / ["NONE"], no `facts` key.
+  2 freeze     -> DECLINE / ["ACCOUNT_FROZEN"], no `facts` key.
+  3 funds      -> DECLINE / ["INSUFFICIENT_FUNDS"], no `facts` key.
+  4 rule eng.  compute_facts() + evaluate_ruleset() from Person 2's modules,
+               used unchanged. Timestamps are parsed to tz-aware datetimes
+               BEFORE the ExtractionContext is built (the raw payload's `ts`
+               is a string and ExtractionContext.event_ts rejects it).
+  5 hold cap.  Holds are bucketed by the DHAKA CLOCK HOUR (UTC+6), computed
+               with astimezone (never "+6" arithmetic). When the bucket is
+               exhausted the HOLD is downgraded to APPROVE with
+               ["HOLD_CAPACITY_EXCEEDED"] and `matched_rules` is deliberately
+               PRESERVED.
+  6 freeze     A DECLINE whose rule set freeze=True sets account.frozen and
+               returns actions = [{"type": "FREEZE", "account_id": ...}].
+               The freeze is PERMANENT for the session lifetime; nothing in
+               the pipeline clears it.
+  7 commit     APPROVE debits the sender and, for a TRANSFER on the INTERNAL
+               rail, credits the counterparty (membership-checked). HOLD
+               debits and opens a HoldRecord keyed by the event's seq.
+               DECLINE changes nothing. The event is appended to the session
+               history in ascending seq order.
+
+3.9 Analyst verdicts (spec.md §5)
+-----------------------------------
+  FRAUD on a referenced TRANSFER marks the counterparty as a confirmed
+  fraudulent payee REGARDLESS of the original decision (approved, held or
+  declined). If the referenced seq has an open HOLD, FRAUD refunds
+  hold.amount to the sender and closes the hold; LEGIT keeps the sender
+  debited and credits the counterparty when rail == "INTERNAL" (NPSB credits
+  nobody). An unknown ref_seq is ACKed with no side effects.
+
+3.10 Explanation format
+-----------------------
+  The golden format is:
+      HOLD by R-ATO-03 (ACCOUNT_TAKEOVER); facts: k=v, k=v.
+  The controlling rule is the LAST matched rule (the stop:true rule, since
+  evaluation halts there) and the reason is the FIRST reason code. The facts
+  are rendered in FIRST-CONSULTATION order — the insertion order of
+  RuleEvaluationResult.evaluated_facts — because compute_facts returns
+  SORTED keys and would not reproduce the golden order. Booleans render
+  lowercase (true/false). rule_engine's own `explanation` string is NOT
+  used: it has a different format and never reaches the client.
+
+  With no matched rule: "<DECISION> by default (reason: <REASON>)."
+
+3.11 Response shape
+-------------------
+  Canonical key order:
+      decision, reason_codes, matched_rules, actions, balance_after, facts,
+      explanation
+  `facts` is present ONLY for events that reached step 4. `balance_after`
+  is omitted when it does not apply (e.g. an ACK) but is NOT omitted when
+  its value is 0. The ACK body is exactly:
+      {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [],
+       "actions": []}
+
+3.12 Validation-order rule (spec.md §2)
+---------------------------------------
+  HTTP 400 errors do NOT consume a seq and never enter `completed` or
+  `stale_seqs` — the API layer rejects them before process_event is called.
+  HTTP 422 DOES consume the seq and IS cached, so a duplicate retry gets the
+  identical 422 back.
+
+
+================================================================================
+ 4. TEST RESULTS
+================================================================================
+
+  Environment: Python 3.13, pytest-asyncio 1.3.0, venv at .venv/
+  Branch:     Infra-Networking-Ledger
+
+  $ source .venv/Scripts/activate && python -m pytest -q
+    156 passed in 7.69s
+
+      113  Phase 1 (wire contracts, validation pipeline, HTTP layer, golden)
+       43  Phase 2 (ledger, sequencing, out-of-order, idempotency, concurrency)
+
+  $ python app/core/check_imports.py
+    all PASS — the core import graph is still acyclic.
+
+  $ python -m pytest tests/test_phase2_ledger_ooo.py -v
+    all 43 pass individually.
+
+Phase 2 coverage map (43 tests):
+  Out-of-order sequencing (3)
+      - the golden wave: [4, 3] arriving before 2 is reordered and executed
+        in seq order; 3 after 4 within 100 ms; history seqs stay ascending.
+  Gap timeout & stale seqs (4)
+      - a dropped seq 2 -> seq 3 returns after ~1500 ms and 2 is in
+        stale_seqs; a late copy of 2 -> 409 STALE_SEQ; gap_timeout_ms from
+        config is honoured (e.g. 200 ms).
+  Idempotency (6)
+      - an identical retry returns the byte-identical cached body; a retry
+        after a RULES_UPDATE still returns the cached body; an altered
+        payload -> 409 PAYLOAD_MISMATCH; a 400 does not consume the seq; a
+        422 consumes the seq and caches the 422.
+  Concurrency (3)
+      - 30 parallel money-outs on one account -> no negative balances, no
+        double-debit, exactly 10 APPROVE + 20 INSUFFICIENT_FUNDS;
+        10 concurrent duplicates of one seq -> one debit, identical bodies;
+        20 shuffled seqs -> history is sorted(2..21).
+  Hold capacity (3)
+      - exhaustion -> APPROVE with ["HOLD_CAPACITY_EXCEEDED"] and
+        matched_rules unchanged; the bucket is keyed by the Dhaka hour
+        (23:30 vs 00:30 are different buckets); a HOLD reserves the balance
+        and records an open hold keyed by seq.
+  Analyst verdicts (5)
+      - FRAUD refunds an open hold; FRAUD on an approved/declined transfer
+        still marks the payee confirmed-fraud; LEGIT credits the
+        counterparty on an INTERNAL rail and keeps the sender debited; LEGIT
+        on NPSB credits nobody.
+  Freeze (5)
+      - a DECLINE+freeze rule sets account.frozen and returns
+        [{"type":"FREEZE","account_id":...}]; a DECLINE without freeze does
+        not; a frozen account declines money-out with ACCOUNT_FROZEN and no
+        `facts` key; a frozen account still accepts SALARY_CREDIT and
+        REMITTANCE_IN and stays frozen.
+  Response shape (6)
+      - money-in / frozen / insufficient-funds bodies omit the `facts` key;
+        key order is decision, reason_codes, matched_rules, actions,
+        balance_after, facts, explanation; balance_after == 0 is not
+        omitted; the ACK body is exactly the golden 4-key shape.
+  Explanation format (3)
+      - matches the golden format, with booleans rendered lowercase.
+  Canonical hashing (3)
+      - key-order independent; distinguishes 1 / 1.0 / true.
+  Golden regression (1)
+      - the 7 golden Night_Watch_Night_0.json deliveries still return the
+        golden ACK bodies.
+
+Manual smoke test (uvicorn on port 8099, --workers 1):
+  GET  /health              -> 200 {"status":"ok"}
+  POST /decide SESSION_START-> 200 ACK
+  POST /decide TRANSFER     -> 200 APPROVE, balance_after 65000
+                                (matches the golden file's expected value)
+  Real-HTTP out-of-order    -> seq 4 waited for seq 3, both ACKed
+  Replay with a changed body -> 409 PAYLOAD_MISMATCH
+  The uvicorn process was stopped by PID and confirmed down.
+
+
+================================================================================
+ 5. BUGS FOUND AND FIXED DURING PHASE 2
+================================================================================
+
+  1. Module/instance name collision.
+     The module-level compiler helper was named `_compile`, which collided
+     with the call `self._compile(raw_rules)`. SessionManager had no
+     `_compile` attribute, so an AttributeError was raised and swallowed by
+     the broad `except Exception`, producing a bogus COMPILATION_FAILED and
+     four Phase 1 regressions.
+     FIX: renamed the module function to `_compile_with`, added a real
+          instance method `_compile` (honouring the injected compiler) and
+          `_compile_or_fail` (wrapping errors in CompilationFailedError),
+          and narrowed the two `except Exception` clauses to
+          `except CompilationFailedError` so a programming bug can never
+          again masquerade as a compilation failure.
+
+  2. SESSION_START was never added to the session history.
+     The out-of-order test showed history [2, 3, 4] instead of [1, 2, 3, 4] —
+     a REAL product bug, not a test bug.
+     FIX: added `self._append_history(session, event["seq"], event)` to
+          _apply_session_start after the ruleset is compiled.
+
+  3. A stale-seq test was written against an already-completed seq.
+     seq 1 had been completed by the SESSION_START, and spec.md §2 checks
+     `completed` BEFORE `stale_seqs`, so the correct answer was
+     PAYLOAD_MISMATCH, not STALE_SEQ.
+     FIX: rewrote the test to use a seq that was genuinely never completed
+          (drop seq 2, process 3 and 4, then replay 2). The precedence rule
+          itself is correct and is now documented in the checklist.
+
+  4. A sync test helper created a NEW event loop to drive the async client,
+     tripping the loop-affinity guard
+     ("state lock belongs to a different event loop").
+     FIX: made the test async and used the existing await _post(...) helper,
+          matching rule 3.3 above.
+
+
+================================================================================
+ 6. OPEN DEPENDENCIES ON PERSON 2 / PERSON 3
+================================================================================
+Recorded in team_coordination_integration_checklist.md as unchecked action
+items. These BLOCK the golden 100% assertion but are NOT Person 1's scope.
+
+  [ ] 1. MISSING GOLDEN FACT KEYWORDS (BLOCKING the golden 100% assertion)
+      Night_Watch_Night_0.json seq 6 expects the facts
+          f.mins_since_sim_swap, f.out_count_10m, f.failed_logins_45m
+      None of them exist in app/core/contracts.py's keyword table, and
+      compute_facts SILENTLY returns {} for unknown f.* keys (verified), so
+      the golden HOLD can never fire.
+      Person 1 deliberately did NOT work around this. The Phase 2 tests use
+      REAL extractor keywords instead (counterparty.is_new, f.txn_count_1h,
+      counterparty.is_confirmed_fraud, txn.amount, account.balance).
+      NOTE for whoever implements it: f.failed_logins_45m must count FAILED
+      LOGINs, whereas the existing f.failed_auth_count_* counts
+      PASSWORD_RESET — they are different event types.
+
+  [ ] 2. app/core/compiler.py IS NOT MERGED YET
+      Person 1 ships an import-if-present hook with a stub fallback, so the
+      service runs standalone and every money event currently takes the
+      default path. When the real compiler lands it is picked up
+      automatically with NO change to session_manager.py. The contract it
+      must honour: compile_ruleset(raw_ruleset) -> CompiledRuleset, sync OR
+      async, raising on an invalid ruleset (any exception type — it is
+      wrapped in CompilationFailedError).
+
+  [ ] 3. THE `account.frozen` FACT
+      The fact reads event["account"]["frozen"], but money events never carry
+      an "account" object — the frozen state lives in the ledger. Person 1
+      exposes it on the session state (account.frozen / AccountState.frozen),
+      but the extractor's contract needs an agreed way to read it.
+
+  Contract notes for Person 2 & 3 (also in the checklist):
+    - compute_facts(context, ruleset, required_facts=None)  [real signature]
+    - evaluate_ruleset(ruleset, event, facts, context=None)  [real signature]
+    - evaluated_facts is INSERTION-ordered; compute_facts returns SORTED keys.
+    - RuleEvaluationResult.explanation does NOT reach the client — the
+      session manager composes the golden-format explanation itself.
+    - ExtractionContext.event_ts requires a datetime; the raw payload's `ts`
+      is a string and is parsed before the context is built.
+    - ExtractionContext requires balance >= 0 and history in ascending seq
+      order, all items being SessionHistoryItem.
+    - The `facts` key appears ONLY for events that reached step 4.
+    - A SESSION_START must open a session at seq == 1.
+    - Test the app with httpx.AsyncClient + httpx.ASGITransport, NOT
+      fastapi.testclient.TestClient (different event loop).
+    - A 400 never consumes a seq; a 422 does and is cached.
+
+
+================================================================================
+ 7. PHASE 3 & PHASE 4 — INTEGRATION HARDENING & DEPLOYMENT
+================================================================================
+
+PHASE 3 — Full Pipeline Integration
+-----------------------------------
+  - Verified `app/session_manager.py` wires `app/core/feature_extractor.py`
+    (`compute_facts`) and `app/core/rule_engine.py` (`evaluate_ruleset`)
+    directly, while preserving the import-if-present hook for
+    `app/core/compiler.py` (`compile_ruleset`, sync or async) with a clean
+    default-only stub fallback until Person 2's branch merges.
+  - Verified all 7 steps of the money-event pipeline (spec.md §4), analyst
+    verdicts (spec.md §5), OOO buffering (`gap_timeout_ms` = 1500 ms),
+    `409 STALE_SEQ`, `409 PAYLOAD_MISMATCH`, and idempotent replay.
+  - Hardened `SessionManager.process_event()` by unifying the gate check and
+    execution under a single `state_lock` acquisition when
+    `seq == next_expected_seq`, removing `_process_after_gate_move` and
+    eliminating any risk of re-acquiring `state_lock` while already held.
+
+PHASE 4 — Production Hardening, Deployment Config & Checklists
+--------------------------------------------------------------
+  - Updated `Dockerfile` CMD to bind `--port ${PORT:-8000} --workers 1` so
+    Render's injected `$PORT` works out of the box while strictly enforcing
+    single-worker in-memory session state (matching `Procfile`, `render.yaml`,
+    and `app/main.py`).
+  - Verified `GET /health` -> `200 {"status": "ok"}` and `POST /decide`
+    cleanly handles `400 MALFORMED_JSON` and concurrent bursts with zero
+    unhandled 500s.
+  - Updated `team_coordination_integration_checklist.md` (Phases 3 & 4 marked
+    `[x]`) and verified full `pytest` suite + live Uvicorn HTTP smoke test.
+
+
+================================================================================
+ 8. DEPLOYMENT REMINDER
+================================================================================
+
+  uvicorn app.main:app --workers 1
+
+  A single worker is REQUIRED: all session state is in-memory and lives in
+  the session_manager singleton, so additional workers would fork divergent
+  state per process.
+
+
+================================================================================
+ END OF LOG
+================================================================================

@@ -1,0 +1,20 @@
+# Night Watch — Render blueprint (Person 1: Infra, Networking & Deployment)
+#
+# Deploy with:  New > Blueprint > point Render at this repository.
+#
+# IMPORTANT: the service runs with `--workers 1` because session state is held
+# in memory. Multiple workers would split the session registry and break the
+# sequencing/idempotency guarantees in spec.md §3.
+
+services:
+  - type: web
+    name: night-watch
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PYTHONUNBUFFERED
+        value: "1"
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
