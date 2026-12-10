@@ -709,10 +709,20 @@ class SessionManager:
         config = config if isinstance(config, Mapping) else {}
         raw_rules = config.get("rules")
 
+        # `config.rules` is optional: a session opened without rules has an
+        # empty, default-only ruleset. It must not be sent to the compiler,
+        # which rejects a non-object ruleset with 422.
+        if raw_rules is None:
+            session.ruleset = _stub_compile_ruleset(None)
+            self._append_history(session, event["seq"], event)
+            return 200, self._ack()
+
         try:
             compiled = await self._compile_or_fail(raw_rules)
         except CompilationFailedError:
-            session.ruleset = _stub_compile_ruleset(None)
+            # Keep accounts/config with empty rules, still honouring the
+            # supplied ruleset's `default` (spec.md §2).
+            session.ruleset = _stub_compile_ruleset(raw_rules)
             return 422, {"error": COMPILATION_FAILED}
 
         session.ruleset = compiled
@@ -735,6 +745,8 @@ class SessionManager:
             return 422, {"error": COMPILATION_FAILED}
 
         session.ruleset = compiled
+        # spec.md §4: every accepted non-money event is recorded in history.
+        self._append_history(session, event["seq"], event)
         return 200, self._ack()
 
     def _apply_analyst_verdict(
@@ -763,6 +775,8 @@ class SessionManager:
             if hold is not None:
                 session.ledger.resolve_hold(hold, verdict if verdict == "FRAUD" else "LEGIT")
 
+        # spec.md §4: every accepted non-money event is recorded in history.
+        self._append_history(session, event["seq"], event)
         return 200, self._ack()
 
     @staticmethod

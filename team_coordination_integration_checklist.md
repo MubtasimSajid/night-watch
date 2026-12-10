@@ -486,6 +486,17 @@ COMPILATION_FAILED = "COMPILATION_FAILED"
 
 ---
 
+## Final Integration Audit (Person 3, pre-submission)
+
+- [x] Code paths traced `main.py → session_manager.py → ledger.py → compiler.py → feature_extractor.py → rule_engine.py`; no stubs left in the live path (the real compiler is imported; the stub is only the import-failure fallback).
+- [x] Compiler: deterministic parser by default; the LLM path is used only when a client is injected, so missing `OPENAI_API_KEY` cannot break compilation.
+- [x] **Fixed:** `SESSION_START` without `config.rules` returned `422 COMPILATION_FAILED` (the compiler rejects `None`). It now opens a default-only session and ACKs.
+- [x] **Fixed:** a failed `SESSION_START` compile dropped the supplied `default`; it now keeps it (spec.md §2 "uses `default`").
+- [x] **Fixed:** accepted `RULES_UPDATE` and `ANALYST_VERDICT` events are now recorded in session history (spec.md §4).
+- [x] `pytest`: 604 passed, 19 skipped, 0 regressions. The 36 failing/erroring tests all need the gitignored `Night_Watch_Night_0.json` (FileNotFoundError) and must be re-run on a machine that has it.
+- [x] `python app/core/check_imports.py`: all checks PASS, import graph acyclic.
+- [x] Live Uvicorn (`--workers 1`) run of `tests/e2e_live.py`: 26/26 checks pass. Covers /health, two-session isolation, a 30-request burst on one account (no double debit), OOO `[3, 2]`, the gap-timeout `STALE_SEQ`, idempotent replay, `PAYLOAD_MISMATCH`, `RULES_UPDATE` 422 rollback + cached retry, FRAUD-verdict hold refund, and the 400 codes.
+
 ## Pre-Submission Verification Checklist (Complete by 9:45 PM)
 - [x] `GET /health` returns `200` `{"status": "ok"}` in `< 1s`.
 - [x] `Night_Watch_Night_0.json` passes 100% of assertions (every status code, decision, reason_code, matched_rule, action, balance_after, fact value, and explanation).
