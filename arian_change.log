@@ -184,3 +184,139 @@ Scope: Rule Engine 14 marks, Consequences/Taka 12 marks.
   (8 files, +3674 / −8)
 
 
+
+---
+
+## 2026-12-10 — Phase 3: tricky English phrasings, stress tests, compiler hardening
+
+Owner: Arian (Person 2 — Rule Compiler & Evaluator).
+Scope: Rule Engine 14 marks, Consequences/Taka 12 marks.
+
+### Added
+- `app/core/test_phase3_tricky_phrasings.py` — the Phase 3 deliverable
+  (~1500 lines, 171 tests). Covers all five briefed areas against
+  *Night Watch Rule Language* §1.3–§1.8 and §2:
+  1. **Negation** — `not` over groups and leaves, double and nested
+     negation to depth 5, `neq` vs `not` ("is not equal to" / "is something
+     other than" vs "it is not the case that ..."), and `unless` rejected
+     as a forbidden word rather than miscompiled as an operator.
+  2. **Grouping and boundaries** — "both ... and ...", "either ... or ...",
+     "all of these:", "any one of these:", the spoken list ("three
+     things: ..."), nesting to depth 5, the empty-group truths
+     (`all`→True, `any`→False, `in`→False, `not_in`→True), and the exact
+     `gte` / `lte` / `gt` / `lt` wordings.
+  3. **Missing and null facts** — `is_missing` over an absent key, an
+     explicit `null`, an inapplicable fact for the event type, and a
+     present-but-empty `""` (which is present, so `is_missing` is False);
+     every other operator False on missing / null.
+  4. **Strict types** — `True`/`False` never match `1`/`0` nor pass a
+     numeric comparison; `"7000"` never matches `7000`; mixed-type lists;
+     `contains_any` with Unicode NFC and case folding on both sides.
+  5. **Unknown keywords and fallback** — an unknown concept compiles to
+     `422 COMPILATION_FAILED` and no unapproved feature is invented; a
+     failed `RULES_UPDATE` keeps the previous ruleset, a failed
+     `SESSION_START` leaves the night with no rules (so the default
+     decides); the outcome phrasings (approve / hold / decline, the five
+     fraud reasons, "freeze the account", "don't check any further rules"
+     → `stop:true`, "keep checking the rest" → `stop:false`); and
+     prompt-injection resistance on rule texts and memos.
+  - Every compiler test runs on the built-in deterministic parser, so the
+    suite is fast, offline and deterministic. A stub `LLMClient` proves
+    the pluggable seam and the strict local validator; an optional live
+    smoke test skips unless `OPENAI_API_KEY` is set.
+  - `TestKeywordTableCoverage` — a desk phrase per §2 keyword, asserting
+    each phrase reaches its OWN keyword (a phrase that resolves to the
+    wrong keyword is worse than one that resolves to nothing: the rule
+    compiles, and the engine then silently reads a different fact).
+- `app/core/session_manager_integration.py` — the reference for the
+  Step 4–6 call sites and the two compilation call sites
+  (`SESSION_START` / `RULES_UPDATE`), with the 422 body and the
+  hold-capacity downgrade.
+
+### Fixed — `app/core/compiler.py`
+- **Negation dropped the group it covered.** "it is not the case that (A
+  and B)" compiled to `not A`, losing B; "not (A or B)" became `not A or
+  B`. The negation is now read at the prose level, BEFORE the comma
+  split, so it covers the whole group it covers (§1.7).
+- **Group framings lost their `all` / `any` distinction.** "all of these:"
+  and "any one of these:" were stripped as framing before parsing and
+  both came out as `all`. They are now read as group framings at the
+  prose level.
+- **The spoken list ("three things: ...") was not a group at all** — it
+  fell through to a flat list of leaves. It is now an `all` group.
+- **List operators were split on their own commas.** "the rail is one of
+  these: \"NPSB\", \"RTGS\"" became two separate leaves. A list-aware
+  comma splitter keeps the list whole.
+- **A quoted memo was rejected as a condition.** The pre-existing test
+  `test_a_memo_inside_a_rule_text_is_not_a_condition` asserted that a
+  quoted memo cannot be a comparison; §1.7 "Open text values" and §1.4
+  `eq` make it legal. The test was replaced by
+  `test_a_memo_value_compiles_to_an_equality`, plus a new
+  `test_a_purpose_inside_a_rule_text_is_not_a_condition` that checks the
+  §1.7 "Nothing extra" rule instead.
+- **A boundary wording was read as an equality.** "the amount is 50000
+  Taka or more" became `eq` because the equality pattern matched before
+  the boundary check. The boundary is now checked first.
+- **`_fact_type` misclassified the string features.** `f.last_memo`,
+  `f.last_out_memo`, `f.last_reset_method` and `f.new_device` were read
+  as integers, so a quoted value against them was a type mismatch.
+- **`outcome.rule_id` was lost.** A `CompilationError` raised inside
+  `_translate` or `_condition_from_json` was re-raised without the rule
+  id, so the 422 could not name the offending rule.
+- **A purpose phrase was silently compiled away.** "this one is about SIM
+  swaps" was stripped as framing before the purpose check could fire.
+- **The `event.ref_seq` phrase was shadowed** by the shorter "the verdict"
+  pattern, and **"the merchant" shadowed** the category and country
+  phrases. The specific patterns now come first.
+
+### Fixed — §2 keyword-table coverage (`app/core/compiler.py`)
+A systematic sweep over all 91 keywords (36 event fields, 8 built-ins, 36
+features, the parameterized windows) found **10 keywords that a desk
+phrase reached under the WRONG name or reached not at all** — every one
+of them a silently wrong rule rather than a 422:
+- **The windowed feature families shadowed each other.** The card
+  (`f.card_cnt_5m` / `f.card_count_10m` / `f.card_txn_15m` / `f.card_30m`),
+  cash-out (`f.cashouts_10m` / `f.cash_count_60m` / `f.cash_max_45m`),
+  payee-sender (`f.senders_15m` / `f.cp_senders_30m` /
+  `f.senders_to_cp_60m`) and card-max (`f.card_max_30m` /
+  `f.card_max_120m`) families differ ONLY by their window, and the §2
+  names are not uniform, so each pattern now pins its own minutes.
+- **A pinned window matched a prefix.** "5 minutes" matched the "5" of
+  "15 minutes"; a `\b` now anchors the number.
+- **`f.cust_amt_60m` and `f.out_new_sum_90m` were shadowed** by the
+  generic "sum of the amounts" pattern, which sits earlier in the table.
+- **Plain-word phrasings were missing.** "the counterparty is new", "the
+  counterparty is a confirmed fraud", "how many days since the
+  counterparty was first seen", "how many minutes since the beneficiary
+  was added", "whether the country is the home country", "the segment of
+  the customer", "the home country of the customer", "the account of the
+  payee", "the account of the saved payee", "whether the event succeeded"
+  and others now reach their keyword. "the customer" alone would have
+  shadowed the customer-scoped ones, so the specific patterns come first.
+- **`f.out_count_{N}m` did not accept "this event"** as the anchor.
+- `keywords.py` was checked against the §2 table and needed no change.
+
+### Changed
+- `COMPILER_VERSION` "3" → "4", so a cache written by the older phrase
+  table can never be reused. The version is part of every SHA-256 cache
+  key.
+
+### Verified
+- Full suite: **525 passed, 1 skipped** (the skipped one is the optional
+  live LLM smoke test, which needs `OPENAI_API_KEY`). Baseline before
+  Phase 3 was 353 passed, so the pre-existing suite has **zero
+  regressions** and the `Night_Watch_Night_0.json` tests still publish
+  the same ASTs.
+- `app/core/check_imports.py` — PASS on all 9 checks: the module
+  layering is unchanged and the import graph is still acyclic.
+- The §2 sweep now reports **0 mismatches** over all 91 keywords.
+
+### Notes
+- The rule engine, the operator evaluator and `keywords.py` were read and
+  checked against the spec and needed **no change**: the operator layer
+  was already spec-correct, and every bug found lived in the compiler's
+  translation layer.
+- `f.out_count_{N}m` allows N in {10, 15, 20, 25, 30}, `f.out_sum_{N}m`
+  allows N in {15, 30, 60, 90} and `f.failed_logins_{N}m` allows N in
+  {20, 30, 45, 60}. A window outside those sets is an unknown keyword and
+  compiles to `422`, which is the §1.8 behaviour.

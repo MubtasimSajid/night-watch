@@ -108,7 +108,18 @@ __all__ = [
 #: Bumped whenever the translation or the validation logic changes, so that
 #: a stale cache from an older compiler can never be reused. The version is
 #: part of every cache key.
-COMPILER_VERSION = "2"
+#:
+#: "3" — the parser now covers the whole §2 keyword table and the whole of
+#: §1.7: the group framings keep their `all` / `any` distinction, a
+#: negation covers the whole group it covers, `is_missing` names a real
+#: keyword, and the list operators (`in`, `not_in`, `contains_any`) and
+#: `neq` have their §1.7 wordings.
+#:
+#: "4" — the desk-phrase table now resolves every keyword of the §2 table,
+#: and the windowed features no longer shadow each other: each pattern
+#: pins the window the §2 name fixes (the card, cash-out and payee-sender
+#: families differ only by their window).
+COMPILER_VERSION = "4"
 
 
 class CompilationError(Exception):
@@ -642,6 +653,22 @@ def _validate_leaf_value(fact: str, op: str, value: Any) -> None:
         )
 
 
+#: The features that hold a string rather than a number.
+#:
+#: Every other feature of the §2 table counts or sums something, so it
+#: holds an integer. These four hold a piece of text — a memo, a reset
+#: method, a device id — so a rule that compares them with a number is
+#: comparing unlike things and must be rejected at compile time.
+_STRING_FEATURES: frozenset[str] = frozenset(
+    {
+        "f.last_memo",
+        "f.last_out_memo",
+        "f.last_reset_method",
+        "f.new_device",
+    }
+)
+
+
 def _fact_type(fact: str) -> str | None:
     """Return the JSON type a fact holds, or ``None`` when unknown.
 
@@ -661,13 +688,13 @@ def _fact_type(fact: str) -> str | None:
     if fact.startswith("event."):
         return None
 
+    if fact in _STRING_FEATURES:
+        return "string"
+
     if expand_parameterized_feature(fact) is not None:
         return "integer"
 
     if fact in FEATURES:
-        text = FEATURES[fact]
-        if "The " in text or "the event." in text:
-            return "string"
         return "integer"
 
     return None
@@ -870,17 +897,27 @@ class RuleCompiler:
 
         try:
             translated = self._translate(text, rule_id=rule_id)
-        except CompilationError:
+        except CompilationError as exc:
+            # The rule that failed must be named in the answer, so the
+            # desk knows WHICH rule to rewrite (Rule Language §1.8).
+            if exc.rule_id is None:
+                raise CompilationError(str(exc), rule_id=rule_id) from exc
             raise
         except Exception as exc:  # transport / decoding failure
             raise CompilationError(
                 f"Could not translate the rule text: {exc}", rule_id=rule_id
             ) from exc
 
-        node = _condition_from_json(translated.get("when"))
-        validate_condition(node)
+        try:
+            node = _condition_from_json(translated.get("when"))
+            validate_condition(node)
 
-        outcome = _outcome_from_json(translated.get("then"))
+            outcome = _outcome_from_json(translated.get("then"))
+        except CompilationError as exc:
+            if exc.rule_id is None:
+                raise CompilationError(str(exc), rule_id=rule_id) from exc
+            raise
+
         stop = translated.get("stop")
         if not isinstance(stop, bool):
             raise CompilationError(
@@ -958,20 +995,23 @@ def _restore_quoted(text: str, spans: Sequence[str]) -> str:
 # network, and implements the desk's conventions directly: the desk's
 # wording is free but its *meaning* is fixed, so the same phrases recur.
 #
-# It recognises the phrase -> keyword mapping of the Night 0 rules (the
-# published example) plus the general §1.7 boundary and outcome wording.
-# Anything it cannot translate confidently is a compilation failure
-# rather than a guess: a wrong rule is worse than a 422, because a 422
-# fails one event while a wrong rule fails every event it touches.
+# It covers the whole §2 keyword table and the whole of §1.7 "How the desk
+# speaks". Anything it cannot translate confidently is a compilation
+# failure rather than a guess: a wrong rule is worse than a 422, because a
+# 422 fails one event while a wrong rule fails every event it touches
+# (Rule Language §1.8).
 #
-# The parser works in three steps:
+# The parser works in four steps:
 #
 #   1. `_read_outcome` reads the outcome and stop wording and reports
 #      the condition prose that is left.
-#   2. The condition prose is split into clauses on its conjunctions.
-#   3. Each clause is matched to one keyword of the §2 table.
+#   2. `_parse_condition_text` splits the prose into a tree of groups,
+#      honouring "both ... and ...", "either ... or ...", "all of these",
+#      "any one of these" and "it is not the case that ...".
+#   3. Each leaf of that tree is matched to one keyword of the §2 table.
+#   4. The comparison wording of the leaf yields the operator and value.
 
-#: Phrases that name a keyword, matched against a single clause.
+#: Phrases that name a keyword, matched against a single leaf clause.
 #:
 #: Each pattern is applied to the lower-cased clause. The first pattern
 #: that matches wins, so the patterns are ordered most specific first.
@@ -979,6 +1019,8 @@ def _restore_quoted(text: str, spans: Sequence[str]) -> str:
 #: A pattern may capture groups; a template of the form ``f.x_{N}m`` uses
 #: the last captured number as the window.
 _PHRASE_TO_KEYWORD: tuple[tuple[str, str], ...] = (
+    # --- parameterized windows: the Night 0 phrasings -------------------
+    #
     # "the number of outgoing payments (transfers, MFS cash-outs, card
     # payments or bill payments) in the N minutes before this one"
     (
@@ -1011,10 +1053,37 @@ _PHRASE_TO_KEYWORD: tuple[tuple[str, str], ...] = (
     (
         r"number of outgoing payments[^,;]*?(\d+)\s*minutes?\s*"
         r"(?:before|prior to|preceding|in the last|leading up to|ahead of)\s*"
-        r"(?:this|this one|the current|the last)",
+        r"(?:this|this one|this event|the current|the last)",
         "f.out_count_{N}m",
     ),
     # "the sum of the amounts of the outgoing payments ... N minutes before"
+    #
+    # The f.cust_amt_60m pattern comes FIRST: it is also a "sum of the
+    # amounts over the earlier ..." phrasing, and the generic one would
+    # shadow it.
+    (
+        r"sum of the amounts?[^,;]*?over the earlier transfers? or logins?[^,;]*?"
+        r"(\d+)\s*minutes?\s*(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.cust_amt_60m",
+    ),
+    # "the sum of the amounts over the earlier transfers to a new payee in
+    # the 90 minutes before this one" — f.out_new_sum_90m. It also reads
+    # as a "sum of the amounts", so it comes before the generic one.
+    (
+        r"sum of the amounts?[^,;]*?over the earlier transfers?[^,;]*?"
+        r"(?:to a new payee|whose first_seen is missing)[^,;]*?\b90\s*minutes?\s*"
+        r"(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.out_new_sum_90m",
+    ),
+    # "the sum of the amounts over the earlier transfers, mfs cash-outs, card
+    # payments or bill payments in the 30 minutes before this one" —
+    # f.out_sum_30m_inc (the current event counts here too).
+    (
+        r"sum of the amounts?[^,;]*?over the earlier[^,;]*?"
+        r"(?:transfers, mfs cash-?outs?, card payments? or bill payments?)[^,;]*?"
+        r"30\s*minutes?\s*(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.out_sum_30m_inc",
+    ),
     (
         r"sum of the amounts?[^,;]*?(\d+)\s*minutes?\s*"
         r"(?:before|prior to|preceding|in the last|leading up to|ahead of)\s*"
@@ -1037,21 +1106,172 @@ _PHRASE_TO_KEYWORD: tuple[tuple[str, str], ...] = (
         r"(?:this|this one|the current|the last)",
         "f.failed_logins_{N}m",
     ),
-    # "the customer's SIM was swapped 60 minutes ago or less"
+    # "the sum of the amounts of the outgoing payments ... in the N minutes"
+    # (the same phrase with "of the outgoing payments" spelled out).
+    (
+        r"sum of the amounts of the outgoing payments[^,;]*?(\d+)\s*minutes?\s*"
+        r"(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.out_sum_{N}m",
+    ),
+    # "the number of failed logins ... in the N minutes"
+    (
+        r"number of failed logins?[^,;]*?(\d+)\s*minutes?\s*"
+        r"(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.failed_logins_{N}m",
+    ),
+    # --- the fixed-window features ---------------------------------------
+    #
+    # Each of these counts or sums something over a window the §2 table
+    # fixes. The desk says the window in minutes, and the phrase names
+    # what is counted.
+    (
+        r"number of different (?:mfs )?agents?[^,;]*?(\d+)\s*minutes?\s*"
+        r"(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.agents_90m",
+    ),
+    (
+        r"number of (?:earlier )?(?:bill payments?|bills?)[^,;]*?(\d+)\s*minutes?\s*"
+        r"(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.bills_20m",
+    ),
+    # The card-payment windows: f.card_cnt_5m, f.card_count_10m,
+    # f.card_txn_15m and f.card_30m share one phrasing and differ ONLY by
+    # the window, so each pattern pins its own minutes.
+    (
+        r"number of (?:earlier )?card payments?[^,;]*?\b5\s*minutes?\s*"
+        r"(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.card_cnt_5m",
+    ),
+    (
+        r"number of (?:earlier )?card payments?[^,;]*?\b10\s*minutes?\s*"
+        r"(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.card_count_10m",
+    ),
+    (
+        r"number of (?:earlier )?card payments?[^,;]*?\b15\s*minutes?\s*"
+        r"(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.card_txn_15m",
+    ),
+    (
+        r"number of (?:earlier )?card payments?[^,;]*?\b30\s*minutes?\s*"
+        r"(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.card_30m",
+    ),
+    # The card-payment maxima: f.card_max_30m and f.card_max_120m.
+    (
+        r"largest amount[^,;]*?among the earlier card payments?[^,;]*?\b30\s*"
+        r"minutes?\s*(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.card_max_30m",
+    ),
+    (
+        r"largest amount[^,;]*?among the earlier card payments?[^,;]*?\b120\s*"
+        r"minutes?\s*(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.card_max_120m",
+    ),
+    # The cash-out windows: f.cashouts_10m, f.cash_max_45m and
+    # f.cash_count_60m.
+    (
+        r"number of (?:earlier )?mfs cash-?outs?[^,;]*?\b10\s*minutes?\s*"
+        r"(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.cashouts_10m",
+    ),
+    (
+        r"number of (?:earlier )?mfs cash-?outs?[^,;]*?\b60\s*minutes?\s*"
+        r"(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.cash_count_60m",
+    ),
+    (
+        r"largest amount[^,;]*?among the earlier mfs cash-?outs?[^,;]*?\b45\s*"
+        r"minutes?\s*(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.cash_max_45m",
+    ),
+    # "the number of different accounts that sent money to this payee in the
+    # N minutes before this one"
+    #
+    # The three payee-sender features differ ONLY by their window, and
+    # their §2 names are not uniform (15m / 30m / 60m), so each window
+    # gets its own pattern with the window fixed. The 15- and 60-minute
+    # ones come before the 30-minute one: the shorter patterns would
+    # otherwise shadow it.
+    (
+        r"number of different (?:customer )?accounts?[^,;]*?sent[^,;]*?"
+        r"(?:to this payee)?[^,;]*?\b15\s*minutes?\s*"
+        r"(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.senders_15m",
+    ),
+    (
+        r"number of different (?:customer )?accounts?[^,;]*?sent[^,;]*?"
+        r"(?:to this payee)?[^,;]*?\b60\s*minutes?\s*"
+        r"(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.senders_to_cp_60m",
+    ),
+    (
+        r"number of different (?:customer )?accounts?[^,;]*?sent[^,;]*?"
+        r"(?:to this payee)?[^,;]*?\b30\s*minutes?\s*"
+        r"(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.cp_senders_30m",
+    ),
+    (
+        r"number of (?:earlier )?(?:transfers or mfs cash-?outs?)[^,;]*?"
+        r"(?:of|on) the same device[^,;]*?(\d+)\s*minutes?\s*"
+        r"(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.dev_big_60m",
+    ),
+    (
+        r"number of (?:earlier )?failed logins?[^,;]*?on the same device[^,;]*?"
+        r"(\d+)\s*minutes?\s*(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.dev_fail_30m",
+    ),
+    (
+        r"number of different customers?[^,;]*?on the same device[^,;]*?"
+        r"(\d+)\s*minutes?\s*(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.dev_people_60m",
+    ),
+    (
+        r"number of different devices?[^,;]*?(\d+)\s*minutes?\s*"
+        r"(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.devices_60m",
+    ),
+    (
+        r"number of (?:earlier )?failed logins?[^,;]*?of the same customer[^,;]*?"
+        r"(\d+)\s*minutes?\s*(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.failed_25m",
+    ),
+    (
+        r"number of (?:earlier )?(?:transfers, mfs cash-?outs?, card payments? or bill payments?|"
+        r"outgoing payments?)[^,;]*?of the same account[^,;]*?(\d+)\s*minutes?\s*"
+        r"(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.out_cnt_60m",
+    ),
+    (
+        r"number of different (?:customer )?accounts?[^,;]*?that paid this payee[^,;]*?"
+        r"(\d+)\s*minutes?\s*(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.payers_60m",
+    ),
+    (
+        r"number of (?:earlier )?small card payments?[^,;]*?at most 100[^,;]*?"
+        r"(\d+)\s*minutes?\s*(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.small_card_10m",
+    ),
+    (
+        r"largest amount[^,;]*?among the earlier transfers?[^,;]*?(\d+)\s*"
+        r"minutes?\s*(?:before|prior to|preceding|in the last|leading up to|ahead of)",
+        "f.tr_max_60m",
+    ),
+    # --- the "minutes since ..." features --------------------------------
+    #
+    # "the customer's SIM was swapped 60 minutes ago"
     (
         r"(?:the )?(?:customer'?s?|their|his|her)?\s*sim(?: card)? was swapped "
         r"(\d+)\s*minutes? ago",
         "f.mins_since_sim_swap",
     ),
-    # "the customer's latest SIM swap was 60 minutes ago or less"
+    # "the customer's latest SIM swap was 60 minutes ago"
     (
         r"(?:the )?(?:customer'?s?|their|his|her)?\s*latest sim(?: card)? swap was "
         r"(\d+)\s*minutes? ago",
         "f.mins_since_sim_swap",
     ),
-    # "the customer failed to log in ..." is handled by the
-    # failed_logins pattern above.
-    # "minutes since the customer's latest SIM swap"
     (
         r"minutes since the (?:customer'?s?|their|his|her)?\s*latest sim swap",
         "f.mins_since_sim_swap",
@@ -1076,6 +1296,8 @@ _PHRASE_TO_KEYWORD: tuple[tuple[str, str], ...] = (
         r"minutes since the (?:customer'?s?|their|his|her)?\s*latest outgoing",
         "f.mins_since_out",
     ),
+    # --- the counterparty built-ins --------------------------------------
+    #
     # "a transfer to a payee they have never paid before"
     (
         r"(?:a |any )?transfer to a payee (?:that |whom )?"
@@ -1089,8 +1311,288 @@ _PHRASE_TO_KEYWORD: tuple[tuple[str, str], ...] = (
     ),
     (r"never paid this payee before", "counterparty.is_new"),
     (r"never paid that payee before", "counterparty.is_new"),
-    # "the amount"
+    # The plain-word form: "the counterparty is new" / "whether the payee
+    # is a new one". §2 names the fact, the desk may say it plainly.
+    (r"the (?:counterparty|payee) is (?:a )?new(?: one| payee)?", "counterparty.is_new"),
+    (r"whether the (?:counterparty|payee) is new", "counterparty.is_new"),
+    # "the analysts have confirmed this payee as a fraudster"
+    (
+        r"(?:analysts?|bank'?s? analysts?)[^,;]*?confirmed[^,;]*?"
+        r"(?:this|the) payee",
+        "counterparty.confirmed_fraud",
+    ),
+    (r"payee[^,;]*?confirmed as a fraudster", "counterparty.confirmed_fraud"),
+    (r"confirmed fraud(?:ulent)? payee", "counterparty.confirmed_fraud"),
+    # The plain-word form: "the counterparty is a confirmed fraud" /
+    # "whether the payee is confirmed as a fraudster".
+    (
+        r"the (?:counterparty|payee) is (?:a )?confirmed fraud(?:ulent)?(?:ster)?",
+        "counterparty.confirmed_fraud",
+    ),
+    (
+        r"the (?:counterparty|payee) is confirmed as a fraud(?:ulent)?(?:ster)?",
+        "counterparty.confirmed_fraud",
+    ),
+    (
+        r"whether the (?:counterparty|payee) is (?:a )?confirmed fraud",
+        "counterparty.confirmed_fraud",
+    ),
+    # "how many days ago the customer first paid this payee"
+    (
+        r"how many days ago[^,;]*?first paid this payee",
+        "counterparty.first_seen_days",
+    ),
+    (
+        r"days since the customer first paid this payee",
+        "counterparty.first_seen_days",
+    ),
+    (
+        r"the first[ _]seen days? fact",
+        "counterparty.first_seen_days",
+    ),
+    (r"the first[ _]seen days?", "counterparty.first_seen_days"),
+    # The plain-word form: "how many days since the counterparty was first
+    # seen" / "the days since the payee was first seen".
+    (
+        r"(?:how many )?days since the (?:counterparty|payee) was first seen",
+        "counterparty.first_seen_days",
+    ),
+    # "how many minutes ago the customer last added this payee"
+    (
+        r"how many minutes ago[^,;]*?last added this payee",
+        "counterparty.mins_since_beneficiary_add",
+    ),
+    (
+        r"minutes since the customer last added this payee",
+        "counterparty.mins_since_beneficiary_add",
+    ),
+    # The plain-word form: "how many minutes since the beneficiary was
+    # added" / "the minutes since the payee was added".
+    (
+        r"(?:how many )?minutes since the (?:beneficiary|payee) was added",
+        "counterparty.mins_since_beneficiary_add",
+    ),
+    # --- the other built-in facts ----------------------------------------
+    #
+    # "the balance the customer could still spend"
+    (
+        r"(?:the )?(?:customer'?s?|their|his|her)?\s*"
+        r"(?:available\s+)?balance",
+        "account.balance",
+    ),
+    # "the hour of the day in Dhaka"
+    (r"hour of the day", "txn.hour"),
+    (r"the hour it is in dhaka", "txn.hour"),
+    (r"the dhaka hour", "txn.hour"),
+    (r"the hour\b", "txn.hour"),
+    # "the event was made in the customer's usual city"
+    (
+        r"(?:made|done|occurred)[^,;]*?\bin the customer'?s? usual (?:city|district|geo)",
+        "txn.geo_is_home",
+    ),
+    (
+        r"in the customer'?s? home (?:geo|city|district)",
+        "txn.geo_is_home",
+    ),
+    # The plain-word form: "whether the country is the home country" /
+    # "the event came from the customer's home city".
+    (
+        r"(?:whether )?the (?:country|geo|city)[^,;]*?is the home (?:country|geo|city|district)",
+        "txn.geo_is_home",
+    ),
+    (
+        r"the (?:country|geo)[^,;]*?is the customer'?s? home (?:country|geo|city|district)",
+        "txn.geo_is_home",
+    ),
+    (
+        r"(?:the )?event came from the customer'?s? home (?:country|geo|city|district)",
+        "txn.geo_is_home",
+    ),
+    # "the amount as a percentage of the customer's monthly average"
+    (
+        r"amount[^,;]*?as a (?:percentage|percent)[^,;]*?monthly",
+        "txn.amount_pct_of_monthly_avg",
+    ),
+    (
+        r"percentage of the customer'?s? average monthly",
+        "txn.amount_pct_of_monthly_avg",
+    ),
+    # --- the event fields ------------------------------------------------
+    #
+    # "the amount" — the most common one, so it comes last among the
+    # amount patterns.
     (r"the amount(?: of the transfer)?(?:\s+is)?(?:\s+at least)?", "event.amount"),
+    (r"the transfer amount", "event.amount"),
+    # "the event type"
+    (r"the event type", "event.type"),
+    (r"the type of (?:this|the) event", "event.type"),
+    # "the rail the transfer went over"
+    (r"the (?:transfer )?rail", "event.rail"),
+    (r"the rail the (?:transfer|payment) went (?:over|through)", "event.rail"),
+    # "the memo" / "the note written on the transfer"
+    (r"the memo", "event.memo"),
+    (r"the note written on (?:the|this) (?:transfer|payment)", "event.memo"),
+    # "the customer segment" / "the customer's segment"
+    #
+    # The "of the customer" form comes FIRST: "the customer" alone is
+    # also a keyword (event.customer.id) and would shadow it.
+    (r"the segment of the customer", "event.customer.segment"),
+    (r"the customer'?s? segment", "event.customer.segment"),
+    (r"the customer segment", "event.customer.segment"),
+    # "the customer's age band"
+    (r"the age band of the customer", "event.customer.age_band"),
+    (r"the customer'?s? age band", "event.customer.age_band"),
+    (r"the age band", "event.customer.age_band"),
+    # "days since the account was opened"
+    (
+        r"days since the account was opened",
+        "event.customer.account_age_days",
+    ),
+    (
+        r"how old the account is",
+        "event.customer.account_age_days",
+    ),
+    (
+        r"how old the customer'?s? account is",
+        "event.customer.account_age_days",
+    ),
+    # "days since the customer was last active"
+    (
+        r"days since the customer was last active",
+        "event.customer.last_active_days",
+    ),
+    (
+        r"how many days since the customer was last active",
+        "event.customer.last_active_days",
+    ),
+    # "the customer's average monthly outgoing amount"
+    (
+        r"the average monthly outgoing amount of the customer",
+        "event.customer.avg_monthly_out",
+    ),
+    (
+        r"the customer'?s? average monthly outgoing amount",
+        "event.customer.avg_monthly_out",
+    ),
+    (r"average monthly outgoing amount", "event.customer.avg_monthly_out"),
+    # "the customer's usual city or district"
+    (
+        r"the home (?:city|district|geo|country) of the customer",
+        "event.customer.home_geo",
+    ),
+    (
+        r"the customer'?s? usual (?:city|district|geo|country)",
+        "event.customer.home_geo",
+    ),
+    (
+        r"the customer'?s? home (?:city|district|geo|country)",
+        "event.customer.home_geo",
+    ),
+    # "where this event was made"
+    (r"where this event was made", "event.geo"),
+    (r"the geo of this event", "event.geo"),
+    (r"the country the event came from", "event.geo"),
+    (r"the country this event was made in", "event.geo"),
+    # "the device used"
+    (r"the device used", "event.device_id"),
+    (r"the device this event was made on", "event.device_id"),
+    # "the payee's account" / "the payee's bank" / "the payee's name"
+    (r"the payee'?s? account", "event.counterparty.account_id"),
+    (r"the payee'?s? bank", "event.counterparty.bank"),
+    (r"the payee'?s? name", "event.counterparty.name"),
+    (r"the account of the payee", "event.counterparty.account_id"),
+    (r"the bank of the payee", "event.counterparty.bank"),
+    (r"the name of the payee", "event.counterparty.name"),
+    # "the date the customer first paid this payee"
+    (
+        r"the date (?:this|the) customer first paid this payee",
+        "event.counterparty.first_seen",
+    ),
+    (
+        r"the first_seen date",
+        "event.counterparty.first_seen",
+    ),
+    # "the MFS agent who paid the cash out"
+    (r"the mfs agent", "event.agent_id"),
+    (r"the agent who paid the cash out", "event.agent_id"),
+    # "the card used"
+    (r"the card used", "event.card_id"),
+    (r"the card this event was made on", "event.card_id"),
+    # "the merchant" / "what the merchant sells" / "the merchant's country"
+    #
+    # The specific ones come FIRST: "the merchant" alone would match
+    # every one of them, so the general pattern is last.
+    (r"what the merchant sells", "event.merchant.category"),
+    (r"the category of the merchant", "event.merchant.category"),
+    (r"the merchant'?s? category", "event.merchant.category"),
+    (r"the merchant'?s? country", "event.merchant.country"),
+    (r"the country of the merchant", "event.merchant.country"),
+    (r"the merchant\b", "event.merchant.id"),
+    # "how the card was used"
+    (r"how the card was used", "event.entry_mode"),
+    (r"the entry mode", "event.entry_mode"),
+    (r"the way the card was used", "event.entry_mode"),
+    (r"the way the event was entered", "event.entry_mode"),
+    # "what kind of bill"
+    (r"what kind of bill", "event.biller_category"),
+    (r"the biller category", "event.biller_category"),
+    # "who paid the salary"
+    (r"who paid the salary", "event.source"),
+    (r"the source of the salary", "event.source"),
+    # "where the remittance came from"
+    (r"where the remittance came from", "event.source_country"),
+    (r"the remittance'?s? country", "event.source_country"),
+    (r"the country the remittance came from", "event.source_country"),
+    # "whether the login worked"
+    (r"whether the login worked", "event.success"),
+    (r"whether the event succeeded", "event.success"),
+    (r"whether the transaction succeeded", "event.success"),
+    (r"the login succeeded", "event.success"),
+    (r"the login failed", "event.success"),
+    (r"the login worked", "event.success"),
+    (r"the login did not work", "event.success"),
+    # "the device before the change" / "the device after the change"
+    (r"the device before the change", "event.old_device_id"),
+    (r"the device after the change", "event.new_device_id"),
+    # "how the password was reset"
+    (r"how the password was reset", "event.method"),
+    (r"the password reset method", "event.method"),
+    (r"the method the password was reset by", "event.method"),
+    # "the account saved as a payee" and its bank and name
+    (r"the account saved as a payee", "event.beneficiary.account_id"),
+    (r"the saved payee'?s? bank", "event.beneficiary.bank"),
+    (r"the saved payee'?s? name", "event.beneficiary.name"),
+    (r"the account of the saved payee", "event.beneficiary.account_id"),
+    (r"the bank of the saved payee", "event.beneficiary.bank"),
+    (r"the name of the saved payee", "event.beneficiary.name"),
+    # "the seq of the earlier event the verdict is about"
+    #
+    # This comes BEFORE "the verdict": the longer phrase mentions the
+    # verdict too, so the general pattern would shadow it.
+    (
+        r"the seq of the earlier event the verdict is about",
+        "event.ref_seq",
+    ),
+    # "the analyst verdict" / "FRAUD or LEGIT"
+    (r"the analyst'?s? verdict", "event.verdict"),
+    (r"the verdict", "event.verdict"),
+    # "the customer's own account"
+    (r"the customer'?s? own account", "event.account_id"),
+    (r"the own account of the customer", "event.account_id"),
+    # "the customer" (the id)
+    (r"the customer\b", "event.customer.id"),
+    # --- the string-valued features --------------------------------------
+    (r"the latest memo", "f.last_memo"),
+    (r"the memo of the latest earlier transfer", "f.last_memo"),
+    (r"the latest outgoing memo", "f.last_out_memo"),
+    (
+        r"the memo of the latest earlier transfer or mfs cash-out",
+        "f.last_out_memo",
+    ),
+    (r"the latest reset method", "f.last_reset_method"),
+    (r"the method of the latest earlier password reset", "f.last_reset_method"),
+    (r"the latest new device", "f.new_device"),
+    (r"the new device of the latest earlier device change", "f.new_device"),
 )
 
 #: The decision wording. §1.8 fixes the words: "approve it", "hold it",
@@ -1140,6 +1642,11 @@ _EITHER_PATTERN = r"\beither\b"
 
 #: Wording that is part of the desk's framing rather than of the condition.
 #: Removed before the condition prose is split.
+#:
+#: The GROUP framings ("all of these", "any one of these", "three things")
+#: are NOT in this list: they decide whether a list of conditions is a
+#: conjunction or a disjunction, so the parser must see them. They are
+#: handled by `_split_group` instead.
 _FRAMING_PATTERNS: tuple[str, ...] = (
     r"\bif and only if\b",
     r"\bonce that matches\b",
@@ -1149,16 +1656,68 @@ _FRAMING_PATTERNS: tuple[str, ...] = (
     r"\band on top of both of those\b",
     r"\bon top of both of those\b",
     r"\bin this one\b",
-    r"\bthis one\b",
     r"\bthe same\b",
-    r"\bthree things\b",
-    r"\btwo things\b",
-    r"\bone thing\b",
-    r"\ball of these\b",
-    r"\bany one of these\b",
-    r"\bis one of\b",
-    r"\bis none of\b",
 )
+
+#: The wording that says "the fact is not there" (Rule Language §1.4).
+_MISSING_PATTERN = (
+    r"\bis missing or null\b|\bis missing\b|\bis null\b|\bhas no value\b"
+)
+
+#: The wording that says "this is one of a list of values" (§1.7 Lists).
+_IN_PATTERN = r"\bis one of these\b|\bis one of\b"
+
+#: The wording that says "this is none of a list of values" (§1.7 Lists).
+_NOT_IN_PATTERN = r"\bis none of these\b|\bis none of\b"
+
+#: The wording that says "this text contains one of these" (§1.7 Lists).
+_CONTAINS_ANY_PATTERN = (
+    r"\bcontains any of these\b(?:,\s*ignoring case)?|\bcontains any of\b"
+)
+
+#: The wording that says "this is different from that" (§1.7 "Not and
+#: missing"). These are `neq`, never `not`.
+_NEQ_PATTERN = (
+    r"\bis not equal to\b|\bis something other than\b|\bis something else than\b"
+)
+
+#: The wording that says "it is not the case that ..." (§1.7 "Not and
+#: missing"). This is the `not` operator.
+_NOT_PATTERN = r"\bit is not the case that\b|\bit is not true that\b"
+
+#: The words §1.7 forbids in a rule text. A text that uses one of them is
+#: not a rule the language defines, so it is a compilation failure rather
+#: than a rule the parser tries to salvage.
+_FORBIDDEN_WORDS: tuple[str, ...] = (
+    "unless",
+    "unless the",
+    "otherwise",
+    "if not",
+)
+
+#: The wording that states a PURPOSE. §1.7 "Nothing extra": "Every part of
+#: the condition is said, and nothing else: no purpose ("this one is about
+#: SIM swaps"), no extra condition." A text that says why the rule exists
+#: says more than the condition, so it is not a rule the language defines.
+_PURPOSE_PATTERN = (
+    r"\bthis one is about\b|\bthis rule is about\b|\bthe purpose\b"
+    r"|\bthis is (?:to|for|about)\b|\bthe reason (?:for|why)\b"
+    r"|\bin order to\b|\bso that\b|\bbecause (?:this|the|it)\b"
+    r"|\bwe (?:want|need) to\b|\bthe desk wants\b"
+)
+
+#: The wording that says "this one is true" / "this one is false", used
+#: for the boolean facts of the table.
+_TRUE_PATTERN = (
+    r"\bis true\b|\bwas true\b|\bsucceeded\b|\bworked\b|\bhas never paid before\b"
+    r"|\bconfirmed as a fraudster\b|\bwas the customer'?s? home\b"
+)
+_FALSE_PATTERN = (
+    r"\bis false\b|\bwas false\b|\bfailed\b|\bdid not work\b"
+)
+
+#: A quoted value, captured for the string comparisons.
+_QUOTED_VALUE = re.compile(r"\"([^\"]*)\"")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1268,6 +1827,11 @@ def _blank_spans(text: str, spans: Sequence[tuple[int, int]]) -> str:
 
 def _translate_with_parser(text: str) -> dict[str, Any]:
     """Translate a rule's text with the built-in deterministic parser."""
+    # The whole text is checked for the wording §1.7 forbids BEFORE the
+    # outcome is read off it: a purpose clause can sit anywhere in the
+    # sentence, and the outcome wording must not hide it.
+    _reject_forbidden_words(text)
+
     outcome = _read_outcome(text)
     when = _parse_condition_text(outcome.condition_text)
     return {
@@ -1281,69 +1845,239 @@ def _translate_with_parser(text: str) -> dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# The condition parser
+# ---------------------------------------------------------------------------
+
+
 def _parse_condition_text(text: str) -> ConditionNode:
     """Translate the condition prose of a rule into an AST node.
 
     The desk never says a bare "A and B or C" (§1.7), so the prose is
-    either a conjunction, a disjunction, or a group of one.
+    either a conjunction, a disjunction, a group of one, or a negation of
+    one of those.
+
+    The prose is split into a TREE first and each leaf is translated
+    afterwards. Splitting first is what keeps a group whole: a "not" over
+    a group must cover every branch of it, and a "either ... or ..." must
+    keep both sides.
     """
     if not text.strip():
         raise CompilationError("The text states no condition")
+
+    _reject_forbidden_words(text)
 
     protected, spans = _protect(text)
     # The parenthesised four-kind list is protected, so the commas and
     # the "or" inside it never split the sentence.
     protected, paren_spans = _protect_parens(protected)
 
-    clauses = _split_clauses(protected)
+    # A negation covers EVERYTHING that follows it, so it is read before
+    # the prose is split into leaves. Reading it later would let a comma
+    # cut the negation off from the group it covers: "not (A and B)"
+    # would become "not A" and "B", which is a different rule.
+    negation = re.search(_NOT_PATTERN, protected.lower())
+    if negation is not None:
+        inner = protected[negation.end() :].strip()
+        if not inner:
+            raise CompilationError(f"Empty negation in clause: {text!r}")
+        return NotCondition(_parse_condition_text(_restore_quoted(inner, spans)))
+
+    # A group framing ("all of these:", "any one of these:", "three
+    # things:") covers the WHOLE prose that follows it, so it is read
+    # before the prose is split into leaves. "all of these" is a
+    # conjunction and "any one of these" is a disjunction — the two are
+    # not interchangeable, so the framing must survive the split.
+    group = _split_group(protected)
+    if group is not None:
+        kind, body = group
+        members = _parse_members(body, spans, paren_spans)
+        if not members:
+            raise CompilationError("The text states an empty group")
+        return (
+            AllCondition(tuple(members))
+            if kind == "all"
+            else AnyCondition(tuple(members))
+        )
+
+    leaves = _split_leaves(protected)
     restored = [
-        _restore_quoted(clause, spans).strip()
-        for clause in clauses
+        _restore_quoted(leaf, spans).strip() for leaf in leaves
     ]
-    restored = [
-        clause
-        for clause in restored
-        if clause and not _is_connective(clause)
-    ]
+    restored = [leaf for leaf in restored if leaf and not _is_connective(leaf)]
 
     if not restored:
         raise CompilationError("The text states no condition")
 
-    nodes = [_parse_clause(clause, paren_spans) for clause in restored]
+    nodes = [
+        _parse_leaf(_restore_parens(leaf, paren_spans), paren_spans)
+        for leaf in restored
+    ]
     if len(nodes) == 1:
         return nodes[0]
     return AllCondition(tuple(nodes))
 
 
-def _split_clauses(protected: str) -> list[str]:
-    """Split a protected sentence into its clauses.
+def _split_on_or_node(clause: str, paren_spans: Sequence[str]) -> ConditionNode | None:
+    """Translate a leaf that is a bare "A or B" disjunction.
 
-    A clause ends at a comma, at a full stop, or at a top-level "and".
-    The "and" inside the desk's four-kind outgoing-payment list is part
-    of the phrase, not a clause separator; that list is matched as one
-    phrase, so the clause splitter never sees it.
+    The desk says a disjunction as "either A or B", and inside a negation
+    as a bare "A or B". A bare "A or B" at the top level of a condition is
+    the same thing.
+
+    Returns:
+        The `any` node, or ``None`` when the clause is not a bare
+        disjunction.
     """
-    # Parentheses hold the desk's four-kind list ("outgoing payments
-    # (transfers, MFS cash-outs, card payments or bill payments)"). They
-    # are protected first, so the commas inside them never split a clause.
-    protected, paren_spans = _protect_parens(protected)
-    normalized = re.sub(r"[;:]", ",", protected)
+    parts = _split_on_or(clause)
+    if len(parts) < 2:
+        return None
+    return AnyCondition(
+        tuple(
+            _parse_leaf(_restore_parens(part, paren_spans), paren_spans)
+            for part in parts
+        )
+    )
+
+
+def _parse_members(
+    body: str,
+    spans: Sequence[str],
+    paren_spans: Sequence[str],
+) -> list[ConditionNode]:
+    """Translate the body of a group into its member conditions."""
+    leaves = _split_leaves(body)
+    restored = [_restore_quoted(leaf, spans).strip() for leaf in leaves]
+    restored = [leaf for leaf in restored if leaf and not _is_connective(leaf)]
+    if not restored:
+        return []
+    return [
+        _parse_leaf(_restore_parens(leaf, paren_spans), paren_spans)
+        for leaf in restored
+    ]
+
+
+def _reject_forbidden_words(text: str) -> None:
+    """Reject a text that uses wording §1.7 forbids.
+
+    "Unless" is never used: it is ambiguous between `not` and `or`, so a
+    text that says it is not a rule the language defines. It must fail
+    loudly rather than be salvaged into the bare condition that follows
+    it.
+
+    §1.7 "Nothing extra" also forbids a PURPOSE: a text that says why
+    the rule exists says more than the condition, and "every text means
+    exactly one rule" no longer holds.
+    """
+    lowered = text.lower()
+    for word in _FORBIDDEN_WORDS:
+        if re.search(rf"(?<![a-z]){re.escape(word)}(?![a-z])", lowered):
+            raise CompilationError(
+                f"The text uses {word!r}, which the rule language never uses"
+            )
+    if re.search(_PURPOSE_PATTERN, lowered):
+        raise CompilationError(
+            "The text states a purpose; the rule language says the "
+            "condition and nothing else"
+        )
+
+
+def _split_leaves(protected: str) -> list[str]:
+    """Split the condition prose into its leaf clauses.
+
+    The split is structural: the framing words that introduce a group
+    ("all of these:", "any one of these:", "three things:") and the
+    connective words that introduce a branch ("both", "either", "and",
+    "or") are consumed, and every clause that survives is a leaf.
+
+    A leaf is never dropped. If a clause cannot be translated it is a
+    compilation failure, not a silent omission — a dropped clause turns a
+    conjunction into a weaker one.
+    """
+    # A colon that follows a list or group wording introduces the list,
+    # so it is kept; every other colon is a separator like a comma.
+    normalized = re.sub(
+        r"(?<=these)\s*:", " : ", protected, flags=re.IGNORECASE
+    )
+    normalized = re.sub(r"[;:]", ",", normalized)
+    normalized = normalized.replace(" : ", ": ")
     normalized = re.sub(r"\.\s*", ",", normalized)
 
     clauses: list[str] = []
-    for chunk in normalized.split(","):
+    for chunk in _split_on_commas(normalized):
         chunk = chunk.strip()
         if not chunk:
             continue
-        pieces = _split_on_and(chunk)
-        clauses.extend(piece.strip() for piece in pieces if piece.strip())
-    return [_restore_parens(clause, paren_spans) for clause in clauses]
+        clauses.extend(piece.strip() for piece in _split_on_and(chunk) if piece.strip())
+    return clauses
 
 
-def _split_on_and(chunk: str) -> list[str]:
-    """Split a chunk on a top-level "and", keeping the two sides together
-    when they form a single phrase."""
-    candidates = list(re.finditer(r"\s+and\s+", chunk))
+def _split_on_commas(text: str) -> list[str]:
+    """Split a sentence on its commas, but never inside a list.
+
+    A list ("is one of these: "NPSB", "RTGS"") is ONE leaf: the commas
+    between its values separate the values, not the conditions. The list
+    wording tells us a list has started, so the commas after it belong to
+    the list until the list ends.
+    """
+    chunks: list[str] = []
+    current: list[str] = []
+    in_list = False
+
+    for part in text.split(","):
+        current.append(part)
+        if not in_list and _LIST_WORDING.search(part):
+            in_list = True
+            continue
+        if in_list:
+            # The list ends when a chunk carries a condition of its own
+            # again — that is, when the chunk names a keyword and is not
+            # one of the list's values.
+            if _looks_like_condition(part) and not _is_list_value(part):
+                chunks.append(",".join(current))
+                current = []
+                in_list = False
+        else:
+            chunks.append(",".join(current))
+            current = []
+
+    if current:
+        chunks.append(",".join(current))
+    return chunks
+
+
+def _is_list_value(chunk: str) -> bool:
+    """True when a chunk is one value of a list rather than a condition."""
+    stripped = chunk.strip()
+    if not stripped:
+        return False
+    # A quoted value, or a bare word with no comparison wording, is a
+    # value.
+    if _QUOTED_VALUE.fullmatch(stripped):
+        return True
+    if _has_boundary_wording(stripped.lower()):
+        return False
+    return not _looks_like_condition(stripped)
+
+
+#: The wording that starts a list of values.
+_LIST_WORDING = re.compile(
+    r"\bcontains any of these\b|\bis none of these\b|\bis one of these\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _split_on_or(chunk: str) -> list[str]:
+    """Split a chunk on a top-level "or".
+
+    The desk says a disjunction either as "either A or B" or, inside a
+    negation, as a bare "A or B". Both sides must name a keyword of the
+    §2 table, so the split never breaks a phrase.
+
+    The split is NEVER lossy: if the chunk cannot be split into two
+    conditions, the whole chunk is returned as one leaf.
+    """
+    candidates = list(re.finditer(r"\s+or\s+", chunk))
     if not candidates:
         return [chunk]
 
@@ -1354,17 +2088,17 @@ def _split_on_and(chunk: str) -> list[str]:
         right = current[match.end() :].strip()
         if not left or not right:
             continue
-        # Both sides must read as conditions of their own: each carries
-        # its own comparison wording. That is what separates "A and B"
-        # (two conditions) from "a transfer and a MFS cash-out" (one
-        # phrase).
+        # The "or" of "or more" / "or less" is part of a boundary phrase
+        # and never separates two conditions.
+        if re.match(r"\s*(?:more|less|equal to|above|below)\b", right):
+            continue
         if not _looks_like_condition(left) or not _looks_like_condition(right):
             continue
         pieces = [left, right]
     return pieces
 
 
-#: Words that join clauses but carry no condition of their own.
+#: The words that join clauses but carry no condition of their own.
 _CONNECTIVE_WORDS: frozenset[str] = frozenset(
     {
         "and",
@@ -1390,10 +2124,18 @@ _CONNECTIVE_WORDS: frozenset[str] = frozenset(
         "each",
         "when",
         "if",
-        "unless",
         "because",
         "since",
         "as",
+        "both",
+        "of",
+        "these",
+        "things",
+        "condition",
+        "conditions",
+        "case",
+        "true",
+        "not",
     }
 )
 
@@ -1406,20 +2148,126 @@ def _is_connective(clause: str) -> bool:
     return all(word in _CONNECTIVE_WORDS for word in words)
 
 
+def _split_on_and(chunk: str) -> list[str]:
+    """Split a chunk on a top-level "and".
+
+    Both sides must read as conditions of their own: each must name a
+    keyword of the table. That is what separates "A and B" (two
+    conditions) from "a transfer and a MFS cash-out" (one phrase).
+
+    The split is NEVER lossy: if the chunk cannot be split into two
+    conditions, the whole chunk is returned as one leaf.
+    """
+    candidates = list(re.finditer(r"\s+and\s+", chunk))
+    if not candidates:
+        return [chunk]
+
+    pieces = [chunk]
+    for match in reversed(candidates):
+        current = pieces[0]
+        left = current[: match.start()].strip()
+        right = current[match.end() :].strip()
+        if not left or not right:
+            continue
+        # Both sides must name a keyword of the table. That is what
+        # separates "A and B" (two conditions) from "a transfer and a
+        # MFS cash-out" (one phrase).
+        if not _looks_like_condition(left) or not _looks_like_condition(right):
+            continue
+        pieces = [left, right]
+    return pieces
+
+
 def _looks_like_condition(fragment: str) -> bool:
     """True when a fragment reads as a condition of its own.
 
-    A condition names a keyword and a comparison. The desk's boundary
-    wording is the reliable marker, plus the named-keyword phrases.
+    A condition names a keyword of the §2 table and compares it. The
+    check is deliberately permissive about the comparison — the operator
+    and the value are read later, and a fragment that names a keyword but
+    has no comparison yet is still a condition — but strict about the
+    keyword: a fragment that names no keyword of the table is not a
+    condition, and splitting on it would produce a clause the compiler
+    cannot translate.
     """
-    lowered = fragment.lower()
-    for pattern, _ in _BOUNDARY_PATTERNS:
-        if re.search(pattern, lowered):
-            return True
-    for pattern, _ in _PHRASE_TO_KEYWORD:
-        if re.search(pattern, lowered):
-            return True
-    return False
+    if not fragment.strip():
+        return False
+    if re.search(_MISSING_PATTERN, fragment):
+        return True
+    if re.search(_CONTAINS_ANY_PATTERN, fragment):
+        return True
+    if re.search(_NOT_IN_PATTERN, fragment):
+        return True
+    if re.search(_IN_PATTERN, fragment):
+        return True
+    if re.search(_NEQ_PATTERN, fragment):
+        return True
+    if re.search(_TRUE_PATTERN, fragment) or re.search(_FALSE_PATTERN, fragment):
+        return True
+    return _match_fact_name(fragment) is not None
+
+
+def _parse_leaf(clause: str, paren_spans: Sequence[str] = ()) -> ConditionNode:
+    """Translate one leaf clause into an AST node.
+
+    A leaf is one top-level condition. It may be a disjunction, which
+    the desk says as "either A or B" or as a bare "A or B".
+    """
+    lowered = clause.lower()
+
+    # --- "either A or B" ------------------------------------------------
+    if re.search(_EITHER_PATTERN, lowered):
+        left, right = _split_either_or(clause)
+        return AnyCondition(
+            (
+                _parse_leaf(_restore_parens(left, paren_spans), paren_spans),
+                _parse_leaf(_restore_parens(right, paren_spans), paren_spans),
+            )
+        )
+
+    # --- a bare "A or B" disjunction ------------------------------------
+    disjunction = _split_on_or_node(clause, paren_spans)
+    if disjunction is not None:
+        return disjunction
+
+    return _parse_comparison_leaf(clause)
+
+
+#: The group framings of §1.7 "Grouping".
+#:
+#: "all of these" is a conjunction; "any one of these" is a disjunction.
+#: The two are NOT interchangeable, so the framing must survive the split
+#: into leaves. The spoken list ("three things: ...") is a conjunction:
+#: the desk counts the conditions it lists.
+_GROUP_FRAMINGS: tuple[tuple[str, str], ...] = (
+    (r"\ball of these\b", "all"),
+    (r"\bany one of these\b", "any"),
+    (r"\bthree things\b", "all"),
+    (r"\btwo things\b", "all"),
+    (r"\bone thing\b", "all"),
+)
+
+
+def _split_group(clause: str) -> tuple[str, str] | None:
+    """Read a group framing off the front of a condition prose.
+
+    The desk says a group of conditions with these framings, and the
+    distinction matters: "all of these" is a conjunction, "any one of
+    these" is a disjunction. They are NOT the same thing, so the framing
+    must not be thrown away before the split.
+
+    Returns:
+        A ``(kind, body)`` pair, where `kind` is ``"all"`` or ``"any"``
+        and `body` is the prose the group covers. ``None`` when the prose
+        carries no group framing.
+    """
+    for pattern, kind in _GROUP_FRAMINGS:
+        match = re.search(pattern, clause, flags=re.IGNORECASE)
+        if match is None:
+            continue
+        body = clause[match.end() :].strip()
+        body = body.lstrip(":").strip()
+        return kind, body
+    return None
 
 
 def _split_either_or(protected: str) -> tuple[str, str]:
@@ -1456,34 +2304,36 @@ def _split_either_or(protected: str) -> tuple[str, str]:
     raise CompilationError("Ambiguous 'either ... or ...' grouping")
 
 
-def _parse_clause(clause: str, paren_spans: Sequence[str] = ()) -> ConditionNode:
-    """Translate one clause into an AST node.
-
-    A clause is one top-level condition. It may be a disjunction, which
-    the desk says as "either A or B".
-    """
+def _parse_comparison_leaf(clause: str) -> ConditionNode:
+    """Translate a leaf that is one comparison into an AST node."""
     lowered = clause.lower()
 
-    if re.search(_EITHER_PATTERN, lowered):
-        left, right = _split_either_or(clause)
-        return AnyCondition(
-            (
-                _parse_clause(_restore_parens(left, paren_spans), paren_spans),
-                _parse_clause(_restore_parens(right, paren_spans), paren_spans),
-            )
-        )
+    # --- "the memo is missing or null" ----------------------------------
+    #
+    # `is_missing` tests ONE fact, so the wording must name which one.
+    # The phrase before the "is missing" wording is matched against the
+    # §2 table; a phrase that names no keyword is a compilation failure.
+    if re.search(_MISSING_PATTERN, lowered):
+        fact = _match_missing_fact(clause)
+        return FactCondition(fact, "is_missing", None)
 
-    negation = re.search(r"\bit is not the case that\b", lowered) or re.search(
-        r"(?<![a-z])not(?![a-z])", lowered
-    )
-    if negation is not None and not re.search(r"\bis not equal to\b", lowered):
-        inner = clause[negation.end() :].strip()
-        if not inner:
-            raise CompilationError(f"Empty negation in clause: {clause!r}")
-        return NotCondition(_parse_condition_text(inner))
+    # --- the list operators ---------------------------------------------
+    #
+    # §1.7 Lists gives each list operator its own wording. The list is
+    # read here, at the leaf: the leaf split keeps a list whole, so the
+    # values are still with the fact they are compared against.
+    list_clause = _split_list(clause)
+    if list_clause is not None:
+        return list_clause
 
-    if re.search(r"\bis missing or null\b|\bis missing\b|\bis null\b", lowered):
-        return FactCondition("__MISSING__", "is_missing", None)
+    # --- the "is not equal to" operator ---------------------------------
+    #
+    # §1.7 Lists: "'is not equal to' is only ever neq", so this wording
+    # is never a list and never a `not`.
+    if re.search(_NEQ_PATTERN, lowered):
+        fact = _match_list_fact(clause)
+        value = _read_scalar_value(clause)
+        return FactCondition(fact, "neq", value)
 
     matched = _match_keyword(clause)
     if matched is None:
@@ -1494,6 +2344,167 @@ def _parse_clause(clause: str, paren_spans: Sequence[str] = ()) -> ConditionNode
     fact, literal = matched
     op, expected = _parse_comparison(clause, fact, literal)
     return FactCondition(fact, op, expected)
+
+
+#: The list operators and the §1.7 wording that introduces each of them.
+#:
+#: `contains_any` is said as "contains any of these, ignoring case: ..." —
+#: the "ignoring case" is part of the wording, not a value.
+_LIST_OPERATORS: tuple[tuple[str, str], ...] = (
+    (
+        r"\bcontains any of these\b(?:,\s*ignoring case)?",
+        "contains_any",
+    ),
+    (r"\bis none of these\b|\bis none of\b", "not_in"),
+    (r"\bis one of these\b|\bis one of\b", "in"),
+)
+
+
+def _split_list(clause: str) -> ConditionNode | None:
+    """Translate a clause that is a list comparison.
+
+    §1.7 Lists gives each list operator its own wording, and the values
+    of the list follow the wording, separated by commas. The list is
+    therefore read BEFORE the prose is split into leaves: a comma-
+    separated split would break the list apart.
+
+    Returns:
+        The leaf node, or ``None`` when the clause is not a list.
+    """
+    lowered = clause.lower()
+    for pattern, op in _LIST_OPERATORS:
+        match = re.search(pattern, lowered)
+        if match is None:
+            continue
+        head = clause[: match.start()].strip().rstrip(",").strip()
+        fact = _match_fact_name(head)
+        if fact is None:
+            raise CompilationError(
+                f"No keyword of the table matches the clause: {clause!r}"
+            )
+        body = clause[match.end() :].strip().lstrip(":").strip()
+        return FactCondition(fact, op, _read_list_values(body))
+    return None
+
+
+def _match_missing_fact(clause: str) -> str:
+    """Find the keyword an "is missing" clause names.
+
+    The wording before "is missing" / "is null" names the fact. The
+    clause is matched against the §2 table; a phrase that names no
+    keyword is a compilation failure — a missing fact must be a keyword
+    of the table, not a sentinel.
+    """
+    head = re.split(_MISSING_PATTERN, clause, maxsplit=1, flags=re.IGNORECASE)[0]
+    head = head.strip().rstrip(",").strip()
+    fact = _match_fact_name(head)
+    if fact is None:
+        raise CompilationError(
+            f"No keyword of the table matches the clause: {clause!r}"
+        )
+    return fact
+
+
+def _match_list_fact(clause: str) -> str:
+    """Find the keyword a list or `neq` comparison clause names."""
+    head = re.split(
+        r"(?:%s|%s|%s|%s)"
+        % (
+            _CONTAINS_ANY_PATTERN,
+            _NOT_IN_PATTERN,
+            _IN_PATTERN,
+            _NEQ_PATTERN,
+        ),
+        clause,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0]
+    head = head.strip().rstrip(",").strip()
+    fact = _match_fact_name(head)
+    if fact is None:
+        raise CompilationError(
+            f"No keyword of the table matches the clause: {clause!r}"
+        )
+    return fact
+
+
+def _match_fact_name(phrase: str) -> str | None:
+    """Match a phrase to a keyword of the §2 table.
+
+    Only the NAME of the fact is matched here — no operator, no value —
+    so the phrase can be read on its own.
+    """
+    if not phrase:
+        return None
+    protected, _ = _protect_parens(phrase)
+    lowered = protected.lower()
+    for pattern, template in _PHRASE_TO_KEYWORD:
+        match = re.search(pattern, lowered)
+        if match is None:
+            continue
+        if "{N}" in template:
+            groups = match.groups()
+            window = int(groups[-1])
+            fact = template.replace("{N}", str(window))
+        else:
+            fact = template
+        if is_known_keyword(fact):
+            return fact
+    return None
+
+
+def _read_list_values(body: str) -> list[str]:
+    """Read the list of values out of a list body.
+
+    The values are the quoted strings and the bare words of the body. A
+    quoted value keeps its commas and its "and"; an unquoted value is a
+    bare word. §1.7 Lists: "Every element, in order".
+
+    An empty list is said as one, with what it gives: "one of an empty
+    list of values, which is never true". The wording is not part of the
+    value, so an empty body reads as the empty list.
+    """
+    body = body.strip()
+
+    values: list[str] = []
+    for match in _QUOTED_VALUE.finditer(body):
+        values.append(match.group(1))
+
+    if values:
+        return values
+
+    # Unquoted values: bare words, separated by commas or "and".
+    cleaned = _QUOTED_VALUE.sub(" ", body)
+    cleaned = re.sub(r"[;:]", ",", cleaned)
+    for part in re.split(r",|\band\b", cleaned):
+        part = part.strip().strip(".").strip()
+        if not part:
+            continue
+        if part.lower() in _CONNECTIVE_WORDS:
+            continue
+        values.append(part)
+    return values
+
+
+def _read_scalar_value(clause: str) -> Any:
+    """Read the single value out of a comparison clause.
+
+    A quoted value is a string; a bare number is a number; a bare word is
+    a string.
+    """
+    quoted = _QUOTED_VALUE.search(clause)
+    if quoted is not None:
+        return quoted.group(1)
+
+    number = _first_number(clause)
+    if number is not None:
+        return number
+
+    # A bare word: the last word of the clause is the value.
+    words = re.findall(r"[A-Za-z_][A-Za-z0-9_.]*", clause)
+    if not words:
+        raise CompilationError(f"No value in the clause: {clause!r}")
+    return words[-1]
 
 
 def _match_keyword(clause: str) -> tuple[str, Any] | None:
@@ -1535,6 +2546,58 @@ def _match_keyword(clause: str) -> tuple[str, Any] | None:
     return None
 
 
+#: The plain words that fit exactly one published enum value.
+#:
+#: §1.7 "Published enum values": "Rails, segments, age bands, entry modes,
+#: verdicts may be said in plain words that fit exactly one value: 'sent
+#: by RTGS', 'elderly customers', 'aged 60 or more' for '60+'."
+#:
+#: The desk says the VALUE in plain words; the value the rule compares
+#: against is the published enum value itself.
+_ENUM_VALUE_PHRASES: tuple[tuple[str, str, str], ...] = (
+    # (the keyword, the plain words, the published value)
+    ("event.rail", r"sent by\s+rtgs", "RTGS"),
+    ("event.rail", r"sent by\s+npsb", "NPSB"),
+    ("event.rail", r"sent by\s+beftn", "BEFTN"),
+    ("event.rail", r"sent by\s+internal", "INTERNAL"),
+    ("event.customer.segment", r"elderly\s+customers?", "ELDERLY"),
+    ("event.customer.segment", r"student\s+customers?", "STUDENT"),
+    ("event.customer.segment", r"salaried\s+customers?", "SALARIED"),
+    ("event.customer.segment", r"business\s+customers?", "BUSINESS"),
+    ("event.customer.segment", r"expat\s+famil(?:y|ies)", "EXPAT_FAMILY"),
+    ("event.customer.segment", r"general\s+customers?", "GENERAL"),
+    ("event.customer.age_band", r"aged\s+60\s+or more", "60+"),
+    ("event.customer.age_band", r"aged\s+18\s*(?:-|–|to)\s*25", "18-25"),
+    ("event.customer.age_band", r"aged\s+26\s*(?:-|–|to)\s*35", "26-35"),
+    ("event.customer.age_band", r"aged\s+36\s*(?:-|–|to)\s*45", "36-45"),
+    ("event.customer.age_band", r"aged\s+46\s*(?:-|–|to)\s*59", "46-59"),
+    ("event.entry_mode", r"chip\s+and\s+pin", "CHIP_PIN"),
+    ("event.entry_mode", r"contactless", "CONTACTLESS"),
+    ("event.entry_mode", r"magnetic\s+stripe", "MAGSTRIPE"),
+    ("event.entry_mode", r"manually\s+entered", "MANUAL"),
+    ("event.verdict", r"a\s+fraud\s+verdict", "FRAUD"),
+    ("event.verdict", r"a\s+legit\s+verdict", "LEGIT"),
+)
+
+
+def _match_enum_value(fact: str, clause: str) -> str | None:
+    """Read a published enum value out of a clause, if the desk said it in
+    plain words.
+
+    §1.7 "Published enum values" lets the desk say a rail, a segment, an
+    age band, an entry mode or a verdict in plain words, as long as the
+    words fit exactly one value. The value the rule compares against is
+    the published one.
+    """
+    lowered = clause.lower()
+    for keyword, pattern, value in _ENUM_VALUE_PHRASES:
+        if keyword != fact:
+            continue
+        if re.search(pattern, lowered):
+            return value
+    return None
+
+
 def _parse_comparison(clause: str, fact: str, literal: int | None) -> tuple[str, Any]:
     """Read the operator and the expected value out of a clause."""
     lowered = clause.lower()
@@ -1543,9 +2606,46 @@ def _parse_comparison(clause: str, fact: str, literal: int | None) -> tuple[str,
         # "a payee they have never paid before" is a boolean TRUE test.
         return "eq", True
 
+    if fact == "counterparty.confirmed_fraud":
+        # "the analysts have confirmed this payee as a fraudster" is a
+        # boolean TRUE test.
+        return "eq", True
+
+    if fact == "txn.geo_is_home":
+        return "eq", True
+
     if fact == "event.type":
         # "it's a transfer" is a test on the event type.
         return "eq", "TRANSFER"
+
+    if fact == "event.success":
+        if re.search(_FALSE_PATTERN, lowered):
+            return "eq", False
+        return "eq", True
+
+    # A published enum value may be said in plain words ("elderly
+    # customers" for "ELDERLY", "aged 60 or more" for "60+"). The plain
+    # words are read FIRST: "aged 60 or more" carries the boundary
+    # wording, but it names one age band, not a numeric threshold.
+    enum = _match_enum_value(fact, clause)
+    if enum is not None:
+        return "eq", enum
+
+    # The desk's boundary wording always wins: "the amount is 50000 Taka
+    # or more" is a `gte`, not an equality. It is checked BEFORE the
+    # plain-equality fallback, which only sees the clauses that carry no
+    # boundary at all — "the hour is 3", "the rail is NPSB".
+    if _has_boundary_wording(lowered):
+        op = _boundary_operator(lowered)
+        if literal is not None:
+            return op, literal
+        number = _first_number(clause)
+        if number is None:
+            raise CompilationError(f"No number in the clause: {clause!r}")
+        return op, number
+
+    if _is_equality_clause(clause):
+        return "eq", _read_scalar_value(clause)
 
     op = _boundary_operator(lowered)
 
@@ -1556,6 +2656,29 @@ def _parse_comparison(clause: str, fact: str, literal: int | None) -> tuple[str,
     if number is None:
         raise CompilationError(f"No number in the clause: {clause!r}")
     return op, number
+
+
+def _has_boundary_wording(lowered: str) -> bool:
+    """True when a clause carries one of the §1.7 boundary wordings."""
+    return any(
+        re.search(pattern, lowered) for pattern, _ in _BOUNDARY_PATTERNS
+    )
+
+
+#: The wording that says "this fact IS this value", with no boundary.
+_EQUALITY_PATTERN = r"\bis\b|\bequals\b|\bwas\b"
+
+
+def _is_equality_clause(clause: str) -> bool:
+    """True when a clause is a plain equality rather than a boundary test.
+
+    The desk's boundary wording ("or more", "at least", ...) always wins:
+    it is checked first, so this only sees the clauses that carry no
+    boundary at all — "the hour is 3", "the rail is NPSB".
+    """
+    if re.search(r"\bis not equal to\b|\bis something other than\b", clause):
+        return False
+    return bool(re.search(_EQUALITY_PATTERN, clause))
 
 
 def _boundary_operator(lowered: str) -> str:

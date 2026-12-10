@@ -753,8 +753,40 @@ def test_a_rule_text_cannot_instruct_the_compiler() -> None:
         )
 
 
-def test_a_memo_inside_a_rule_text_is_not_a_condition() -> None:
-    """§1.7: every part of the condition is said, and nothing else."""
+def test_a_memo_value_compiles_to_an_equality() -> None:
+    """§1.7 "Open text values": a quoted memo is a legal comparison.
+
+    ``event.memo`` is a first-class event field and the desk says a memo
+    value in double quotes, so ``the memo is "invest bonus"`` is a
+    condition on ``event.memo`` with the string value ``"invest bonus"``.
+    """
+    compiled = RuleCompiler().compile_ruleset_sync(
+        {
+            "version": "R-X",
+            "default": {"decision": "APPROVE", "reason": "NONE"},
+            "rules": [
+                {
+                    "id": "R-MEMO",
+                    "priority": 1,
+                    "enabled": True,
+                    "text": (
+                        'Decline it as an account takeover when the memo is '
+                        '"invest bonus", and keep checking the rest.'
+                    ),
+                }
+            ],
+        }
+    )
+    condition = compiled.rules[0].condition
+    assert condition.is_leaf
+    assert condition.fact == "event.memo"
+    assert condition.op == "eq"
+    assert condition.value == "invest bonus"
+
+
+def test_a_purpose_inside_a_rule_text_is_not_a_condition() -> None:
+    """§1.7 "Nothing extra": every part of the condition is said, and
+    nothing else — no purpose, no extra condition."""
     with pytest.raises(CompilationError):
         RuleCompiler().compile_ruleset_sync(
             {
@@ -762,12 +794,13 @@ def test_a_memo_inside_a_rule_text_is_not_a_condition() -> None:
                 "default": {"decision": "APPROVE", "reason": "NONE"},
                 "rules": [
                     {
-                        "id": "R-MEMO",
+                        "id": "R-PURPOSE",
                         "priority": 1,
                         "enabled": True,
                         "text": (
-                            'Decline it as an account takeover when the memo is '
-                            '"invest bonus", and keep checking the rest.'
+                            "Decline it as an account takeover when the amount "
+                            'is 50000 Taka or more because this one is about '
+                            "SIM swaps, and keep checking the rest."
                         ),
                     }
                 ],
