@@ -179,3 +179,8 @@ Scope: Rule Engine 14 marks, Consequences/Taka 12 marks.
   `SessionHistoryItem.raw`, so a session manager that builds history without
   the original payload will silently produce `null` / `0` for them.
 
+### Commit
+- `06583d5` — add rule compiler, 422 fallback and deterministic rule evaluation
+  (8 files, +3674 / −8)
+
+
