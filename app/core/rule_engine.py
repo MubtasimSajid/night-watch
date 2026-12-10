@@ -22,14 +22,21 @@ Evaluation guarantees
 7. `is_missing` returns True when the fact is absent or null, and False when
    the fact holds a value (including `0`, `False` and `""`).
 
-Dependency direction: `rule_engine` imports only from `contracts`.
+Dependency direction: `rule_engine` imports only from `contracts`,
+`ast_nodes` and `operators`.
 """
 
 from __future__ import annotations
 
-import unicodedata
 from typing import Any, Mapping
 
+from .ast_nodes import (
+    AllCondition,
+    AnyCondition,
+    ConditionNode,
+    FactCondition,
+    NotCondition,
+)
 from .contracts import (
     CompiledCondition,
     CompiledRule,
@@ -38,18 +45,16 @@ from .contracts import (
     ExtractionContext,
     RuleEvaluationResult,
 )
+from .operators import SUPPORTED_OPERATORS
+from .operators import apply_operator as apply_operator_impl
 
 __all__ = [
     "evaluate_ruleset",
     "evaluate_condition",
     "apply_operator",
     "RuleEvaluationError",
+    "SUPPORTED_OPERATORS",
 ]
-
-#: Operators supported by the engine.
-SUPPORTED_OPERATORS: frozenset[str] = frozenset(
-    {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "is_missing"}
-)
 
 
 class RuleEvaluationError(RuntimeError):
@@ -146,13 +151,22 @@ def evaluate_ruleset(
 
 
 def evaluate_condition(
-    condition: CompiledCondition,
+    condition: "CompiledCondition | ConditionNode",
     facts: Mapping[str, Any],
     event: Mapping[str, Any] | None = None,
     context: ExtractionContext | None = None,
     consulted: dict[str, Any] | None = None,
 ) -> bool:
     """Evaluate one AST node against the fact map.
+
+    Accepts both AST representations:
+
+    * the typed nodes of `ast_nodes` (`FactCondition`, `AllCondition`,
+      `AnyCondition`, `NotCondition`), and
+    * the legacy `CompiledCondition` union dataclass from `contracts`.
+
+    Both encode the same Rule Language §1.1 shapes, so both evaluate to the
+    same boolean.
 
     Args:
         condition: The AST node.
@@ -170,20 +184,38 @@ def evaluate_condition(
     Raises:
         RuleEvaluationError: If the node is structurally invalid.
     """
+    # --- typed AST nodes (ast_nodes.py) ---------------------------------
+    if isinstance(condition, FactCondition):
+        return _evaluate_fact(
+            condition.fact, condition.op, condition.value, facts, event, context, consulted
+        )
+
+    if isinstance(condition, AllCondition):
+        return all(
+            evaluate_condition(child, facts, event, context, consulted)
+            for child in condition.conditions
+        )
+
+    if isinstance(condition, AnyCondition):
+        return any(
+            evaluate_condition(child, facts, event, context, consulted)
+            for child in condition.conditions
+        )
+
+    if isinstance(condition, NotCondition):
+        return not evaluate_condition(
+            condition.condition, facts, event, context, consulted
+        )
+
+    # --- legacy CompiledCondition union (contracts.py) -------------------
     if condition.is_leaf:
         fact_name = condition.fact
         op = condition.op
         if fact_name is None or op is None:
             raise RuleEvaluationError("Leaf condition requires 'fact' and 'op'")
-        if op not in SUPPORTED_OPERATORS:
-            raise RuleEvaluationError(f"Unsupported operator: {op!r}")
-
-        value = _resolve_fact(fact_name, facts, event, context)
-        if consulted is not None:
-            # Only record non-event facts: `event.*` values are never echoed.
-            if not fact_name.startswith("event."):
-                consulted[fact_name] = value
-        return apply_operator(op, value, condition.value)
+        return _evaluate_fact(
+            fact_name, op, condition.value, facts, event, context, consulted
+        )
 
     if condition.all_of is not None:
         return all(
@@ -205,8 +237,34 @@ def evaluate_condition(
     raise RuleEvaluationError("Condition node has no recognised shape")
 
 
+def _evaluate_fact(
+    fact_name: str,
+    op: str,
+    expected: Any,
+    facts: Mapping[str, Any],
+    event: Mapping[str, Any] | None,
+    context: ExtractionContext | None,
+    consulted: dict[str, Any] | None,
+) -> bool:
+    """Evaluate one leaf comparison and record the fact it read."""
+    if op not in SUPPORTED_OPERATORS:
+        raise RuleEvaluationError(f"Unsupported operator: {op!r}")
+
+    value = _resolve_fact(fact_name, facts, event, context)
+    if consulted is not None:
+        # Only record non-event facts: `event.*` values are never echoed.
+        if not fact_name.startswith("event."):
+            consulted[fact_name] = value
+    return apply_operator(op, value, expected)
+
+
 def apply_operator(op: str, actual: Any, expected: Any) -> bool:
     """Apply a single operator with strict typing and missing-value semantics.
+
+    This is a thin delegation to `operators.apply_operator`, which owns the
+    single implementation of the Rule Language §1.4 semantics. It is
+    re-exported here because `rule_engine.apply_operator` is the name other
+    modules (and the team) import.
 
     Args:
         op: One of `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `not_in`,
@@ -217,68 +275,14 @@ def apply_operator(op: str, actual: Any, expected: Any) -> bool:
     Returns:
         The comparison result. Every operator except `is_missing` returns
         False for a missing or type-mismatched fact.
+
+    Raises:
+        RuleEvaluationError: If `op` is not a supported operator.
     """
-    if op == "is_missing":
-        return actual is None
-
-    if actual is None:
-        # Missing/null fact: all other operators are False, including
-        # `neq` and `not_in`.
-        return False
-
-    if op == "eq":
-        return _strict_eq(actual, expected)
-
-    if op == "neq":
-        # False when types mismatch; True only for a genuine value difference.
-        if not _types_compatible(actual, expected):
-            return False
-        return not _strict_eq(actual, expected)
-
-    if op in {"gt", "gte", "lt", "lte"}:
-        if isinstance(actual, bool) or isinstance(expected, bool):
-            return False
-        if not isinstance(actual, (int, float)) or not isinstance(expected, (int, float)):
-            return False
-        if op == "gt":
-            return actual > expected
-        if op == "gte":
-            return actual >= expected
-        if op == "lt":
-            return actual < expected
-        return actual <= expected
-
-    if op == "in":
-        if not isinstance(expected, (list, tuple, set, frozenset)):
-            return False
-        return any(_strict_eq(actual, candidate) for candidate in expected)
-
-    if op == "not_in":
-        if not isinstance(expected, (list, tuple, set, frozenset)):
-            return False
-        if expected and not _types_compatible(actual, expected[0]):
-            # Mismatched type against the candidate list -> False, not True.
-            return False
-        return not any(_strict_eq(actual, candidate) for candidate in expected)
-
-    if op == "contains_any":
-        if not isinstance(actual, str):
-            return False
-        if not isinstance(expected, (list, tuple, set, frozenset)):
-            return False
-        # Normalization order matters: lowercase FIRST, then NFC. Applying NFC
-        # before lowercasing can split a composed capital into a decomposed
-        # sequence whose lowercase form no longer matches the other side.
-        normalized_actual = unicodedata.normalize("NFC", actual.lower())
-        for candidate in expected:
-            if not isinstance(candidate, str):
-                continue
-            normalized_candidate = unicodedata.normalize("NFC", candidate.lower())
-            if normalized_candidate in normalized_actual:
-                return True
-        return False
-
-    raise RuleEvaluationError(f"Unsupported operator: {op!r}")
+    try:
+        return apply_operator_impl(op, actual, expected)
+    except ValueError as exc:
+        raise RuleEvaluationError(str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -314,44 +318,6 @@ def _resolve_event_path(fact_name: str, event: Mapping[str, Any]) -> Any:
         if node is None:
             return None
     return node
-
-
-def _types_compatible(actual: Any, expected: Any) -> bool:
-    """Return True when `actual` and `expected` are of comparable JSON types.
-
-    Booleans are never comparable with numbers, and numbers are never
-    comparable with strings.
-    """
-    actual_is_bool = isinstance(actual, bool)
-    expected_is_bool = isinstance(expected, bool)
-    if actual_is_bool != expected_is_bool:
-        return False
-    if actual_is_bool:
-        return True
-    if isinstance(actual, (int, float)) and isinstance(expected, (int, float)):
-        return True
-    if isinstance(actual, str) and isinstance(expected, str):
-        return True
-    if actual is None or expected is None:
-        return False
-    return type(actual) is type(expected)
-
-
-def _strict_eq(actual: Any, expected: Any) -> bool:
-    """Equality with strict JSON typing: `True != 1`, `False != 0`."""
-    if not _types_compatible(actual, expected):
-        return False
-    if isinstance(actual, bool):
-        return actual is expected
-    if isinstance(actual, (int, float)) and isinstance(expected, (int, float)):
-        return actual == expected
-    if isinstance(actual, str) and isinstance(expected, str):
-        return actual == expected
-    if isinstance(actual, (list, tuple)) and isinstance(expected, (list, tuple)):
-        return len(actual) == len(expected) and all(
-            _strict_eq(a, b) for a, b in zip(actual, expected)
-        )
-    return actual == expected
 
 
 def _append_reason(reason_codes: list[str], reason: str) -> None:
