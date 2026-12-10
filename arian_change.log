@@ -320,3 +320,7 @@ of them a silently wrong rule rather than a 422:
   allows N in {15, 30, 60, 90} and `f.failed_logins_{N}m` allows N in
   {20, 30, 45, 60}. A window outside those sets is an unknown keyword and
   compiles to `422`, which is the §1.8 behaviour.
+
+### Commit
+- `70c8662` — harden the rule compiler against tricky English phrasings
+  (4 files, +3176 / −106)
